@@ -6,17 +6,23 @@ import hashlib
 import json
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
 import psycopg
+from pydantic import BaseModel, Field
 
+from src.config import Settings, get_settings
+from src.indexing.chunker import BGEChunker, ChunkRecord
+from src.indexing.embedder import BGEEmbedder
 from src.intake.email_parser import (
     ExtractedAttachment,
     ParsedEmailMessage,
     ParsedEmailThread,
     _sort_messages_chronologically,
 )
+from src.telemetry import TelemetryLogger
 
 
 def _message_content_hash(msg: ParsedEmailMessage) -> str:
@@ -315,7 +321,7 @@ def get_thread_sources(conn: psycopg.Connection, thread_id: UUID) -> list[dict[s
         """
         SELECT s.source_id, s.thread_id, s.attached_by_message_id,
                s.attached_by_rfc_message_id, s.email_filename, s.subject,
-               s.attachment_filename, s.sha256, s.byte_size,
+               s.attachment_filename, s.raw_bytes_path, s.sha256, s.byte_size,
                s.physical_page_count, s.status, s.created_at
         FROM sources s
         WHERE s.thread_id = %s
@@ -323,3 +329,305 @@ def get_thread_sources(conn: psycopg.Connection, thread_id: UUID) -> list[dict[s
         """,
         (str(thread_id),),
     ).fetchall()
+
+
+class SourceReadbackReport(BaseModel):
+    """Per-PDF integrity and parity verification result."""
+
+    source_id: UUID
+    attachment_filename: str
+    disk_path: str
+    expected_sha256: str
+    actual_sha256: str | None = None
+    sha256_match: bool
+    physical_page_count: int
+    manifest_page_count: int
+    page_count_match: bool
+    stored_chunk_count: int
+    indexed_chunk_count: int
+    chunk_parity_match: bool
+    max_token_count: int = 0
+
+
+class ReadbackReport(BaseModel):
+    """Full thread/source post-persistence and post-restart verification report."""
+
+    passed: bool
+    thread_id: UUID | None = None
+    source_reports: list[SourceReadbackReport] = Field(default_factory=list)
+    email_chunk_count: int = 0
+    stored_chunk_ids: set[str] = Field(default_factory=set)
+    indexed_chunk_ids: set[str] = Field(default_factory=set)
+    chunk_parity_match: bool = False
+    max_token_count: int = 0
+    errors: list[str] = Field(default_factory=list)
+
+
+def index_source(
+    conn: psycopg.Connection,
+    source_id: UUID,
+    *,
+    settings: Settings | None = None,
+    telemetry: TelemetryLogger | None = None,
+    chunker: BGEChunker | None = None,
+    embedder: BGEEmbedder | None = None,
+) -> list[ChunkRecord]:
+    """Chunk extracted_units + structured_tables for one PDF source and index into pgvector/tsvector."""
+    cfg = settings or get_settings()
+    ch = chunker or BGEChunker(cfg)
+    emb = embedder or BGEEmbedder(cfg, telemetry=telemetry)
+
+    src = conn.execute(
+        "SELECT source_id, thread_id, attachment_filename FROM sources WHERE source_id = %s",
+        (str(source_id),),
+    ).fetchone()
+    if src is None:
+        raise ValueError(f"Unknown source_id: {source_id}")
+    thread_id = UUID(str(src["thread_id"])) if src["thread_id"] else None
+    att_name = str(src["attachment_filename"] or "")
+
+    units = conn.execute(
+        """
+        SELECT unit_id, physical_page_num, unit_type, heading_path, content_text
+        FROM extracted_units
+        WHERE source_id = %s
+        ORDER BY physical_page_num, unit_id
+        """,
+        (str(source_id),),
+    ).fetchall()
+
+    tables = conn.execute(
+        """
+        SELECT table_id, physical_page_num, table_title, flattened_headers,
+               rows_json, detected_unit
+        FROM structured_tables
+        WHERE source_id = %s
+        ORDER BY physical_page_num, table_id
+        """,
+        (str(source_id),),
+    ).fetchall()
+
+    unit_chunks = ch.chunk_extracted_units(
+        units,
+        thread_id=thread_id,
+        source_id=source_id,
+        attachment_filename=att_name,
+    )
+    table_chunks = ch.chunk_structured_tables(
+        tables,
+        thread_id=thread_id,
+        source_id=source_id,
+        attachment_filename=att_name,
+    )
+    all_chunks = [*unit_chunks, *table_chunks]
+    emb.index_chunks(conn, all_chunks, source_id=source_id, thread_id=thread_id, replace_existing=True)
+    return all_chunks
+
+
+def index_thread(
+    conn: psycopg.Connection,
+    thread_id: UUID,
+    *,
+    settings: Settings | None = None,
+    telemetry: TelemetryLogger | None = None,
+    chunker: BGEChunker | None = None,
+    embedder: BGEEmbedder | None = None,
+) -> list[ChunkRecord]:
+    """Chunk and index all email_messages (source_id=NULL) and all PDF sources in a thread."""
+    cfg = settings or get_settings()
+    ch = chunker or BGEChunker(cfg)
+    emb = embedder or BGEEmbedder(cfg, telemetry=telemetry)
+
+    all_chunks: list[ChunkRecord] = []
+
+    # 1. Email messages (thread_id set, source_id=NULL)
+    messages = get_thread_messages(conn, thread_id)
+    email_chunks = ch.chunk_email_messages(messages, thread_id=thread_id)
+    emb.index_chunks(
+        conn,
+        email_chunks,
+        source_id=None,
+        thread_id=thread_id,
+        replace_existing=True,
+    )
+    all_chunks.extend(email_chunks)
+
+    # 2. All PDF sources belonging to this thread
+    sources = get_thread_sources(conn, thread_id)
+    for src in sources:
+        sid = UUID(str(src["source_id"]))
+        src_chunks = index_source(
+            conn,
+            sid,
+            settings=cfg,
+            telemetry=telemetry,
+            chunker=ch,
+            embedder=emb,
+        )
+        all_chunks.extend(src_chunks)
+
+    return all_chunks
+
+
+def verify_readback(
+    conn: psycopg.Connection,
+    thread_id: UUID | None = None,
+    *,
+    source_id: UUID | None = None,
+    expected_chunk_ids: set[UUID] | set[str] | None = None,
+) -> ReadbackReport:
+    """Verify disk SHA-256, page_manifest count, and stored vs indexed chunk_id parity."""
+    if thread_id is None and source_id is None:
+        raise ValueError("Either thread_id or source_id must be provided to verify_readback")
+
+    errors: list[str] = []
+    if thread_id is not None:
+        source_rows = get_thread_sources(conn, thread_id)
+    else:
+        source_rows = conn.execute(
+            """
+            SELECT s.source_id, s.thread_id, s.attached_by_message_id,
+                   s.attached_by_rfc_message_id, s.email_filename, s.subject,
+                   s.attachment_filename, s.raw_bytes_path, s.sha256, s.byte_size,
+                   s.physical_page_count, s.status, s.created_at
+            FROM sources s
+            WHERE s.source_id = %s
+            """,
+            (str(source_id),),
+        ).fetchall()
+        if source_rows and source_rows[0]["thread_id"]:
+            thread_id = UUID(str(source_rows[0]["thread_id"]))
+
+    source_reports: list[SourceReadbackReport] = []
+    all_stored_ids: set[str] = set()
+    all_indexed_ids: set[str] = set()
+    max_token_count = 0
+
+    for src in source_rows:
+        sid = UUID(str(src["source_id"]))
+        disk_path_str = str(src["raw_bytes_path"] or "")
+        expected_sha = str(src["sha256"] or "")
+        actual_sha: str | None = None
+        sha_match = False
+
+        p = Path(disk_path_str) if disk_path_str else None
+        if p is not None and p.is_file():
+            actual_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+            sha_match = actual_sha == expected_sha
+        if not sha_match:
+            errors.append(
+                f"SHA-256 mismatch or missing file for source {sid} ({src['attachment_filename']}): "
+                f"expected={expected_sha}, actual={actual_sha}, path={disk_path_str}"
+            )
+
+        phys_pages = int(src["physical_page_count"] or 0)
+        manifest_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) AS cnt FROM page_manifest WHERE source_id = %s",
+                (str(sid),),
+            ).fetchone()["cnt"]
+        )
+        page_match = phys_pages > 0 and manifest_cnt == phys_pages
+        if not page_match:
+            errors.append(
+                f"Page manifest count mismatch for source {sid}: "
+                f"manifest={manifest_cnt}, physical_page_count={phys_pages}"
+            )
+
+        chunk_rows = conn.execute(
+            """
+            SELECT chunk_id, token_count,
+                   (embedding IS NOT NULL AND tsv IS NOT NULL AND token_count <= 420) AS is_indexed
+            FROM chunks
+            WHERE source_id = %s
+            """,
+            (str(sid),),
+        ).fetchall()
+        src_stored = {str(r["chunk_id"]) for r in chunk_rows}
+        src_indexed = {str(r["chunk_id"]) for r in chunk_rows if r["is_indexed"]}
+        src_max_tok = max((int(r["token_count"]) for r in chunk_rows), default=0)
+        max_token_count = max(max_token_count, src_max_tok)
+
+        src_parity = src_stored == src_indexed
+        if not src_parity:
+            errors.append(
+                f"Chunk index parity mismatch for source {sid}: "
+                f"stored={len(src_stored)}, indexed={len(src_indexed)}"
+            )
+
+        all_stored_ids.update(src_stored)
+        all_indexed_ids.update(src_indexed)
+
+        source_reports.append(
+            SourceReadbackReport(
+                source_id=sid,
+                attachment_filename=str(src["attachment_filename"]),
+                disk_path=disk_path_str,
+                expected_sha256=expected_sha,
+                actual_sha256=actual_sha,
+                sha256_match=sha_match,
+                physical_page_count=phys_pages,
+                manifest_page_count=manifest_cnt,
+                page_count_match=page_match,
+                stored_chunk_count=len(src_stored),
+                indexed_chunk_count=len(src_indexed),
+                chunk_parity_match=src_parity,
+                max_token_count=src_max_tok,
+            )
+        )
+
+    email_chunk_count = 0
+    if thread_id is not None:
+        email_rows = conn.execute(
+            """
+            SELECT chunk_id, token_count,
+                   (embedding IS NOT NULL AND tsv IS NOT NULL AND token_count <= 420) AS is_indexed
+            FROM chunks
+            WHERE thread_id = %s AND source_id IS NULL
+            """,
+            (str(thread_id),),
+        ).fetchall()
+        email_chunk_count = len(email_rows)
+        email_stored = {str(r["chunk_id"]) for r in email_rows}
+        email_indexed = {str(r["chunk_id"]) for r in email_rows if r["is_indexed"]}
+        email_max_tok = max((int(r["token_count"]) for r in email_rows), default=0)
+        max_token_count = max(max_token_count, email_max_tok)
+        all_stored_ids.update(email_stored)
+        all_indexed_ids.update(email_indexed)
+
+    parity_match = (all_stored_ids == all_indexed_ids) and (len(all_stored_ids) > 0)
+    if not all_stored_ids:
+        errors.append("No chunks stored for thread/source")
+    elif all_stored_ids != all_indexed_ids:
+        errors.append(
+            f"Overall chunk parity mismatch: stored={len(all_stored_ids)}, indexed={len(all_indexed_ids)}"
+        )
+
+    if expected_chunk_ids is not None:
+        expected_strs = {str(cid) for cid in expected_chunk_ids}
+        if all_stored_ids != expected_strs or all_indexed_ids != expected_strs:
+            parity_match = False
+            errors.append(
+                f"Expected chunk ID parity mismatch: expected={len(expected_strs)}, "
+                f"stored={len(all_stored_ids)}, indexed={len(all_indexed_ids)}"
+            )
+
+    if max_token_count > 420:
+        errors.append(f"Token safety violation: max_token_count={max_token_count} > 420")
+
+    passed = (
+        len(errors) == 0
+        and parity_match
+        and all(r.sha256_match and r.page_count_match and r.chunk_parity_match for r in source_reports)
+    )
+    return ReadbackReport(
+        passed=passed,
+        thread_id=thread_id,
+        source_reports=source_reports,
+        email_chunk_count=email_chunk_count,
+        stored_chunk_ids=all_stored_ids,
+        indexed_chunk_ids=all_indexed_ids,
+        chunk_parity_match=parity_match,
+        max_token_count=max_token_count,
+        errors=errors,
+    )
