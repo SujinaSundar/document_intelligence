@@ -15,7 +15,15 @@ from PIL import Image, ImageDraw
 
 from src.config import Settings
 from src.db.connection import apply_schema, get_connection
-from src.db.repository import create_source_record, save_email_messages, update_source_record
+from src.db.repository import (
+    create_source_record,
+    get_thread_messages,
+    get_thread_sources,
+    resolve_or_create_thread,
+    save_email_messages,
+    update_source_record,
+    upsert_thread_messages,
+)
 from src.extraction.page_profiler import PageProfiler
 from src.intake.email_parser import parse_eml_bytes
 from src.intake.malware_scanner import (
@@ -414,3 +422,119 @@ def test_end_to_end_step1_postgres_and_clamav(tmp_path: Path) -> None:
         ).fetchone()
         assert err_row is not None
         assert err_row["verdict"] == "ERROR"
+
+
+def test_multi_eml_and_multi_pdf_thread_relationships(tmp_path: Path) -> None:
+    """Verify Email->Thread (multi-.eml + 0-PDF reply) and Message->Attachment->PDF linkage."""
+    settings = Settings(
+        data_dir=tmp_path,
+        raw_attachments_dir=tmp_path / "raw",
+        quarantine_dir=tmp_path / "quarantine",
+    )
+    settings.ensure_directories()
+    apply_schema(settings=settings)
+
+    # Create two distinct synthetic PDFs
+    doc_v1 = pymupdf.open()
+    doc_v1.new_page().insert_text((50, 50), "Draft pricing v1: $100", fontsize=12)
+    pdf_v1 = doc_v1.tobytes()
+
+    doc_v2 = pymupdf.open()
+    doc_v2.new_page().insert_text((50, 50), "Approved pricing v2: $125", fontsize=12)
+    pdf_v2 = doc_v2.tobytes()
+
+    uid_tag = uuid4().hex[:8]
+    id1 = f"<t1-{uid_tag}@example.com>"
+    id2 = f"<t2-{uid_tag}@example.com>"
+    id3 = f"<t3-{uid_tag}@example.com>"
+
+    # Separate EML 1: Initial email with quote_v1.pdf
+    eml1 = EmailMessage()
+    eml1["Message-ID"] = id1
+    eml1["From"] = "Vendor <vendor@example.com>"
+    eml1["To"] = "Buyer <buyer@example.com>"
+    eml1["Subject"] = "Supplier Quote"
+    eml1["Date"] = "Wed, 12 Nov 2025 09:00:00 +0000"
+    eml1.set_content("Attached is draft quote v1.")
+    eml1.add_attachment(pdf_v1, maintype="application", subtype="pdf", filename="quote_v1.pdf")
+
+    # Separate EML 2: Text-only reply (0 PDF attachments!) referencing Message 1
+    eml2 = EmailMessage()
+    eml2["Message-ID"] = id2
+    eml2["In-Reply-To"] = id1
+    eml2["From"] = "Buyer <buyer@example.com>"
+    eml2["To"] = "Vendor <vendor@example.com>"
+    eml2["Subject"] = "Re: Supplier Quote"
+    eml2["Date"] = "Wed, 12 Nov 2025 10:00:00 +0000"
+    eml2.set_content("Please revise pricing and ignore v1.")
+
+    # Separate EML 3: Follow-up with 2 PDF attachments (quote_v2.pdf + appendix.pdf)
+    eml3 = EmailMessage()
+    eml3["Message-ID"] = id3
+    eml3["In-Reply-To"] = id2
+    eml3["References"] = f"{id1} {id2}"
+    eml3["From"] = "Vendor <vendor@example.com>"
+    eml3["To"] = "Buyer <buyer@example.com>"
+    eml3["Subject"] = "Re: Supplier Quote"
+    eml3["Date"] = "Wed, 12 Nov 2025 11:00:00 +0000"
+    eml3.set_content("Attached are revised quote v2 and appendix.")
+    eml3.add_attachment(pdf_v2, maintype="application", subtype="pdf", filename="quote_v2.pdf")
+    eml3.add_attachment(pdf_v1, maintype="application", subtype="pdf", filename="appendix.pdf")
+
+    parsed1 = parse_eml_bytes(eml1.as_bytes(), "email1.eml")
+    parsed2 = parse_eml_bytes(eml2.as_bytes(), "email2.eml")
+    parsed3 = parse_eml_bytes(eml3.as_bytes(), "email3.eml")
+
+    assert parsed1.attachments[0].origin_rfc_message_id == id1
+    assert len(parsed2.attachments) == 0
+    assert [a.origin_rfc_message_id for a in parsed3.attachments] == [id3, id3]
+
+    with get_connection(settings) as conn:
+        # Ingest out of order (email3, then email1, then email2) to prove chronological thread merge
+        t3 = resolve_or_create_thread(conn, parsed3)
+        map3 = upsert_thread_messages(conn, t3, parsed3.messages)
+        for att in parsed3.attachments:
+            create_source_record(
+                conn,
+                thread=parsed3,
+                attachment=att,
+                thread_id=t3,
+                attached_by_message_id=map3.get(att.origin_rfc_message_id or ""),
+                status="clean",
+            )
+
+        t1 = resolve_or_create_thread(conn, parsed1)
+        assert t1 == t3
+        map1 = upsert_thread_messages(conn, t1, parsed1.messages)
+        for att in parsed1.attachments:
+            create_source_record(
+                conn,
+                thread=parsed1,
+                attachment=att,
+                thread_id=t1,
+                attached_by_message_id=map1.get(att.origin_rfc_message_id or ""),
+                status="clean",
+            )
+
+        t2 = resolve_or_create_thread(conn, parsed2)
+        assert t2 == t1
+        map2 = upsert_thread_messages(conn, t2, parsed2.messages)
+        conn.commit()
+
+        msgs = get_thread_messages(conn, t1)
+        assert len(msgs) == 3
+        assert [(m["sequence_num"], m["rfc_message_id"]) for m in msgs] == [
+            (1, id1),
+            (2, id2),
+            (3, id3),
+        ]
+
+        srcs = get_thread_sources(conn, t1)
+        assert len(srcs) == 3
+        by_name = {s["attachment_filename"]: s for s in srcs}
+        assert str(by_name["quote_v1.pdf"]["attached_by_message_id"]) == str(map1[id1])
+        assert str(by_name["quote_v2.pdf"]["attached_by_message_id"]) == str(map3[id3])
+        assert str(by_name["appendix.pdf"]["attached_by_message_id"]) == str(map3[id3])
+        assert by_name["quote_v1.pdf"]["attached_by_rfc_message_id"] == id1
+        assert by_name["quote_v2.pdf"]["attached_by_rfc_message_id"] == id3
+        assert map2[id2] is not None

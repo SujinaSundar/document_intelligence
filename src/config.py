@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     data_dir: Path = Path("data")
     raw_attachments_dir: Path = Path("data/raw_attachments")
     quarantine_dir: Path = Path("data/quarantine")
+    extraction_cache_dir: Path = Path("data/cache/extraction")
 
     # Privacy & fallback
     local_only: bool = False
@@ -53,8 +54,16 @@ class Settings(BaseSettings):
     native_text_min_chars: int = Field(default=50, ge=0)
     mixed_image_area_ratio: float = Field(default=0.15, ge=0.0, le=1.0)
     vector_outline_min_drawings: int = Field(default=50, ge=0)
+    grid_table_min_drawings: int = Field(default=15, ge=0)
+    render_dpi: int = Field(default=300, ge=72, le=600)
     max_chunk_tokens: int = Field(default=420, ge=1, le=512)
     confidence_escalation_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
+    sparse_text_min_chars: int = Field(default=10, ge=0)
+    sparse_text_min_ink_ratio: float = Field(default=0.015, ge=0.0, le=1.0)
+    incomplete_bbox_coverage_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
+    table_empty_cell_max_ratio: float = Field(default=0.45, ge=0.0, le=1.0)
+    vision_max_retries: int = Field(default=1, ge=0, le=1)
+    use_docling_pipeline: bool = False
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -68,10 +77,11 @@ class Settings(BaseSettings):
         )
 
     def ensure_directories(self) -> None:
-        """Create local data, attachment, and quarantine directories if missing."""
+        """Create local data, attachment, quarantine, and cache directories if missing."""
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.raw_attachments_dir.mkdir(parents=True, exist_ok=True)
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
+        self.extraction_cache_dir.mkdir(parents=True, exist_ok=True)
 
 
 @lru_cache(maxsize=1)

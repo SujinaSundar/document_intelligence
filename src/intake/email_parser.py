@@ -154,6 +154,7 @@ class ExtractedAttachment(BaseModel):
     raw_bytes: bytes
     sha256: str
     byte_size: int
+    origin_rfc_message_id: str | None = None
 
 
 class ParsedEmailMessage(BaseModel):
@@ -174,6 +175,7 @@ class ParsedEmailThread(BaseModel):
     """Result of parsing an .eml file into chronological messages and PDF attachments."""
 
     email_filename: str
+    thread_key: str = ""
     subject: str = ""
     messages: list[ParsedEmailMessage] = Field(default_factory=list)
     attachments: list[ExtractedAttachment] = Field(default_factory=list)
@@ -184,6 +186,7 @@ def _extract_body_and_parts(
     collected_rfc_messages: list[EmailMessage],
     collected_attachments: list[ExtractedAttachment],
     seen_attachment_keys: set[tuple[str, str]],
+    origin_rfc_message_id: str | None = None,
 ) -> str:
     """Extract readable body text for `msg` while gathering nested rfc822 and PDF parts."""
     plain_parts: list[str] = []
@@ -196,7 +199,12 @@ def _extract_body_and_parts(
         if disp == "attachment" or ctype == "application/pdf" or (
             filename and filename.lower().endswith(".pdf")
         ):
-            _maybe_collect_pdf(msg, collected_attachments, seen_attachment_keys)
+            _maybe_collect_pdf(
+                msg,
+                collected_attachments,
+                seen_attachment_keys,
+                origin_rfc_message_id=origin_rfc_message_id,
+            )
             return ""
         payload = msg.get_content()
         if isinstance(payload, bytes):
@@ -222,7 +230,12 @@ def _extract_body_and_parts(
         if disp == "attachment" or ctype == "application/pdf" or (
             filename and filename.lower().endswith(".pdf")
         ):
-            _maybe_collect_pdf(part, collected_attachments, seen_attachment_keys)
+            _maybe_collect_pdf(
+                part,
+                collected_attachments,
+                seen_attachment_keys,
+                origin_rfc_message_id=origin_rfc_message_id,
+            )
             continue
 
         if part.is_multipart():
@@ -231,6 +244,7 @@ def _extract_body_and_parts(
                 collected_rfc_messages,
                 collected_attachments,
                 seen_attachment_keys,
+                origin_rfc_message_id=origin_rfc_message_id,
             )
             if nested_text:
                 plain_parts.append(nested_text)
@@ -258,6 +272,8 @@ def _maybe_collect_pdf(
     part: EmailMessage,
     collected_attachments: list[ExtractedAttachment],
     seen_keys: set[tuple[str, str]],
+    *,
+    origin_rfc_message_id: str | None = None,
 ) -> None:
     ctype = part.get_content_type()
     filename = _safe_filename(part.get_filename(), fallback="attachment.pdf")
@@ -279,6 +295,7 @@ def _maybe_collect_pdf(
             raw_bytes=raw_bytes,
             sha256=sha256,
             byte_size=len(raw_bytes),
+            origin_rfc_message_id=origin_rfc_message_id,
         )
     )
 
@@ -517,6 +534,23 @@ def _sort_messages_chronologically(messages: list[ParsedEmailMessage]) -> list[P
     return ordered
 
 
+def _compute_thread_key(
+    ordered_messages: list[ParsedEmailMessage],
+    raw_bytes: bytes,
+) -> str:
+    """Derive a stable thread_key from RFC root References / In-Reply-To / Message-ID."""
+    for msg in ordered_messages:
+        if msg.references:
+            return f"rfc:{msg.references[0]}"
+    for msg in ordered_messages:
+        if msg.in_reply_to:
+            return f"rfc:{msg.in_reply_to}"
+    for msg in ordered_messages:
+        if msg.rfc_message_id:
+            return f"rfc:{msg.rfc_message_id}"
+    return f"eml:{hashlib.sha256(raw_bytes).hexdigest()}"
+
+
 def parse_eml_bytes(raw_bytes: bytes, email_filename: str = "input.eml") -> ParsedEmailThread:
     """Parse raw .eml bytes into chronologically ordered messages and PDF attachments."""
     root_msg = BytesParser(policy=policy.default).parsebytes(raw_bytes)
@@ -532,13 +566,14 @@ def parse_eml_bytes(raw_bytes: bytes, email_filename: str = "input.eml") -> Pars
         msg = rfc_queue[processed_idx]
         processed_idx += 1
 
+        rfc_message_id = str(msg.get("Message-ID") or "").strip() or None
         body_text = _extract_body_and_parts(
             msg,
             rfc_queue,
             attachments,
             seen_attachment_keys,
+            origin_rfc_message_id=rfc_message_id,
         )
-        rfc_message_id = str(msg.get("Message-ID") or "").strip() or None
         in_reply_to = str(msg.get("In-Reply-To") or "").strip() or None
         references = _parse_references(msg.get("References"))
         sender_list = _parse_address_list([msg.get("From")])
@@ -560,8 +595,10 @@ def parse_eml_bytes(raw_bytes: bytes, email_filename: str = "input.eml") -> Pars
         all_segments.extend(segments)
 
     ordered_messages = _sort_messages_chronologically(all_segments)
+    thread_key = _compute_thread_key(ordered_messages, raw_bytes)
     return ParsedEmailThread(
         email_filename=Path(email_filename).name,
+        thread_key=thread_key,
         subject=top_subject,
         messages=ordered_messages,
         attachments=attachments,
