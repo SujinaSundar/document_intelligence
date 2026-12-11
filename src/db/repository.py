@@ -14,6 +14,8 @@ import psycopg
 from pydantic import BaseModel, Field
 
 from src.config import Settings, get_settings
+from src.extraction.page_profiler import PageProfiler
+from src.extraction.router import ExtractionRouter
 from src.indexing.chunker import BGEChunker, ChunkRecord
 from src.indexing.embedder import BGEEmbedder
 from src.intake.email_parser import (
@@ -21,6 +23,12 @@ from src.intake.email_parser import (
     ParsedEmailMessage,
     ParsedEmailThread,
     _sort_messages_chronologically,
+    parse_eml_bytes,
+)
+from src.intake.malware_scanner import (
+    ClamAVScanner,
+    MalwareDetectedError,
+    persist_clean_attachment,
 )
 from src.telemetry import TelemetryLogger
 
@@ -504,6 +512,8 @@ def verify_readback(
     max_token_count = 0
 
     for src in source_rows:
+        if str(src.get("status") or "") == "quarantined":
+            continue
         sid = UUID(str(src["source_id"]))
         disk_path_str = str(src["raw_bytes_path"] or "")
         expected_sha = str(src["sha256"] or "")
@@ -630,4 +640,214 @@ def verify_readback(
         chunk_parity_match=parity_match,
         max_token_count=max_token_count,
         errors=errors,
+    )
+
+
+class IngestedSourceSummary(BaseModel):
+    """Per-PDF summary produced by ingest_eml_payloads."""
+
+    source_id: UUID
+    attachment_filename: str
+    sha256: str
+    scan_verdict: str
+    signature: str | None = None
+    quarantine_path: str | None = None
+    physical_page_count: int = 0
+    status: str
+
+
+class IngestThreadSummary(BaseModel):
+    """End-to-end R01-R05 + thread_resolver summary for an ingested thread."""
+
+    thread_id: UUID
+    thread_key: str
+    subject: str
+    message_count: int
+    sources: list[IngestedSourceSummary] = Field(default_factory=list)
+    quarantined_count: int = 0
+    chunk_count: int = 0
+    extracted_question_count: int = 0
+    active_constraint_count: int = 0
+    ambiguity_count: int = 0
+
+
+def ingest_eml_payloads(
+    conn: psycopg.Connection,
+    eml_files: list[tuple[str, bytes]],
+    *,
+    settings: Settings | None = None,
+    telemetry: TelemetryLogger | None = None,
+    resolve_thread: bool = True,
+) -> IngestThreadSummary:
+    """Ingest one or more .eml files into a thread: R01->R02->R03->extract->R04/R05->thread_resolver."""
+    if not eml_files:
+        raise ValueError("At least one .eml payload is required")
+
+    cfg = settings or get_settings()
+    cfg.ensure_directories()
+    tel = telemetry or TelemetryLogger(conn=conn)
+    if tel._conn is None:
+        tel.bind_connection(conn)
+
+    scanner = ClamAVScanner(settings=cfg, telemetry=tel)
+    profiler = PageProfiler(settings=cfg, telemetry=tel)
+    router = ExtractionRouter(settings=cfg, telemetry=tel)
+    embedder = BGEEmbedder(settings=cfg, telemetry=tel)
+
+    thread_id: UUID | None = None
+    thread_key = ""
+    subject = ""
+    ingested_sources: list[IngestedSourceSummary] = []
+    quarantined_count = 0
+
+    for filename, raw_bytes in eml_files:
+        parsed = parse_eml_bytes(raw_bytes, email_filename=filename)
+        tid = resolve_or_create_thread(conn, parsed)
+        if thread_id is None:
+            thread_id = tid
+            thread_key = parsed.thread_key
+            subject = parsed.subject
+        msg_map = upsert_thread_messages(conn, tid, parsed.messages)
+
+        for att in parsed.attachments:
+            existing = conn.execute(
+                """
+                SELECT source_id, status, physical_page_count, raw_bytes_path
+                FROM sources
+                WHERE thread_id = %s AND sha256 = %s AND attachment_filename = %s
+                LIMIT 1
+                """,
+                (str(tid), att.sha256, att.filename),
+            ).fetchone()
+            if existing is not None:
+                sid = UUID(str(existing["source_id"]))
+                receipt_row = conn.execute(
+                    "SELECT verdict, signature, quarantine_path FROM scan_receipts WHERE source_id = %s ORDER BY scanned_at DESC LIMIT 1",
+                    (str(sid),),
+                ).fetchone()
+                verdict_str = str(receipt_row["verdict"]) if receipt_row else "CLEAN"
+                old_path = str(existing["raw_bytes_path"] or "")
+                if verdict_str == "CLEAN" and (not old_path or not Path(old_path).is_file()):
+                    cfg.ensure_directories()
+                    restored = cfg.raw_attachments_dir / f"{att.sha256}_{Path(att.filename).name}"
+                    restored.write_bytes(att.raw_bytes)
+                    update_source_record(conn, sid, raw_bytes_path=str(restored))
+                ingested_sources.append(
+                    IngestedSourceSummary(
+                        source_id=sid,
+                        attachment_filename=att.filename,
+                        sha256=att.sha256,
+                        scan_verdict=verdict_str,
+                        signature=receipt_row["signature"] if receipt_row else None,
+                        quarantine_path=receipt_row["quarantine_path"] if receipt_row else None,
+                        physical_page_count=int(existing["physical_page_count"] or 0),
+                        status=str(existing["status"]),
+                    )
+                )
+                continue
+
+            sid = create_source_record(
+                conn,
+                thread=parsed,
+                attachment=att,
+                thread_id=tid,
+                attached_by_message_id=msg_map.get(att.origin_rfc_message_id or ""),
+                status="scanning",
+            )
+            try:
+                receipt = scanner.scan_bytes(
+                    att.raw_bytes,
+                    filename=att.filename,
+                    source_id=sid,
+                    conn=conn,
+                    raise_on_infected=True,
+                )
+            except MalwareDetectedError as exc:
+                quarantined_count += 1
+                update_source_record(conn, sid, status="quarantined")
+                ingested_sources.append(
+                    IngestedSourceSummary(
+                        source_id=sid,
+                        attachment_filename=att.filename,
+                        sha256=att.sha256,
+                        scan_verdict=exc.receipt.verdict,
+                        signature=exc.receipt.signature,
+                        quarantine_path=exc.receipt.quarantine_path,
+                        physical_page_count=0,
+                        status="quarantined",
+                    )
+                )
+                continue
+
+            disk_path = persist_clean_attachment(
+                att.raw_bytes, att.filename, att.sha256, receipt, settings=cfg
+            )
+            update_source_record(conn, sid, raw_bytes_path=str(disk_path), status="clean")
+            profile = profiler.profile_pdf_file(disk_path, scan_receipt=receipt, source_id=sid, conn=conn)
+            router.extract_pdf_bytes(
+                att.raw_bytes,
+                scan_receipt=receipt,
+                source_id=sid,
+                conn=conn,
+                profiles=profile.pages,
+            )
+            src_row = conn.execute(
+                "SELECT status FROM sources WHERE source_id = %s",
+                (str(sid),),
+            ).fetchone()
+            ingested_sources.append(
+                IngestedSourceSummary(
+                    source_id=sid,
+                    attachment_filename=att.filename,
+                    sha256=att.sha256,
+                    scan_verdict=receipt.verdict,
+                    signature=receipt.signature,
+                    quarantine_path=receipt.quarantine_path,
+                    physical_page_count=profile.physical_page_count,
+                    status=str(src_row["status"]) if src_row else "extracted",
+                )
+            )
+
+    assert thread_id is not None
+    t_row = conn.execute(
+        "SELECT thread_key, subject FROM threads WHERE thread_id = %s",
+        (str(thread_id),),
+    ).fetchone()
+    if t_row is not None:
+        thread_key = str(t_row["thread_key"])
+        subject = str(t_row["subject"] or subject)
+
+    # Index only non-quarantined sources + email messages
+    chunks = index_thread(conn, thread_id, settings=cfg, telemetry=tel, embedder=embedder)
+
+    primary_sid = next(
+        (s.source_id for s in ingested_sources if s.scan_verdict == "CLEAN"),
+        ingested_sources[0].source_id if ingested_sources else None,
+    )
+    q_cnt = 0
+    c_cnt = 0
+    a_cnt = 0
+    if resolve_thread:
+        from src.qa.thread_resolver import ThreadResolver
+
+        resolver = ThreadResolver(settings=cfg, telemetry=tel)
+        res = resolver.resolve_thread(
+            conn, thread_id=thread_id, source_id=primary_sid, force_refresh=True
+        )
+        q_cnt = len(res.extracted_questions)
+        c_cnt = len(res.active_constraints)
+        a_cnt = len(res.ambiguities)
+
+    msg_count = len(get_thread_messages(conn, thread_id))
+    return IngestThreadSummary(
+        thread_id=thread_id,
+        thread_key=thread_key,
+        subject=subject,
+        message_count=msg_count,
+        sources=ingested_sources,
+        quarantined_count=quarantined_count,
+        chunk_count=len(chunks),
+        extracted_question_count=q_cnt,
+        active_constraint_count=c_cnt,
+        ambiguity_count=a_cnt,
     )

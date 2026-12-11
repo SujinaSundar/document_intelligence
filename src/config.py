@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
-from pydantic import Field, computed_field
+from pydantic import AliasChoices, Field, computed_field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,13 +26,31 @@ class Settings(BaseSettings):
     # ClamAV
     clamd_host: str = "localhost"
     clamd_port: int = 3310
-    clamd_timeout_sec: float = 30.0
+    clamav_timeout_seconds: float = Field(
+        default=60.0,
+        gt=0.0,
+        validation_alias=AliasChoices(
+            "CLAMAV_TIMEOUT_SECONDS",
+            "clamav_timeout_seconds",
+            "CLAMD_TIMEOUT_SEC",
+            "clamd_timeout_sec",
+        ),
+    )
+
+    @property
+    def clamd_timeout_sec(self) -> float:
+        """Backward-compatible alias for clamav_timeout_seconds."""
+        return self.clamav_timeout_seconds
 
     # Local storage
     data_dir: Path = Path("data")
     raw_attachments_dir: Path = Path("data/raw_attachments")
     quarantine_dir: Path = Path("data/quarantine")
     extraction_cache_dir: Path = Path("data/cache/extraction")
+
+    # API Server
+    api_host: str = "0.0.0.0"
+    api_port: int = 8006
 
     # Privacy & fallback
     local_only: bool = False

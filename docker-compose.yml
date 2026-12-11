@@ -23,6 +23,10 @@ services:
     image: clamav/clamav:stable
     container_name: email_intel_clamav
     restart: unless-stopped
+    environment:
+      CLAMD_CONF_StreamMaxLength: "100M"
+      CLAMD_CONF_MaxFileSize: "200M"
+      CLAMD_CONF_MaxScanSize: "400M"
     ports:
       - "${CLAMD_PORT:-3310}:3310"
     volumes:

@@ -25,6 +25,7 @@ data/
 .cache/
 *.quarantine
 *.log
+answers.json
 
 # OS / editor artifacts
 .DS_Store

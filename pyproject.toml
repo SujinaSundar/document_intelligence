@@ -25,6 +25,9 @@ dependencies = [
 [project.optional-dependencies]
 docling = ["docling>=2.0.0"]
 
+[project.scripts]
+email-intel = "src.cli:app"
+
 [dependency-groups]
 dev = [
     "pytest>=8.2.0",

@@ -1,0 +1,44 @@
+[
+  {
+    "question_text": "What is the approved price for SKU-710 and the accounts payable contact?",
+    "expected_status": "VERIFIED",
+    "expected_substrings": [
+      "1,400.00",
+      "ap-ops@northwind-supply.example"
+    ],
+    "relevant_substrings": [
+      "SKU-710",
+      "ap-ops@northwind-supply.example"
+    ],
+    "is_negative_control": false
+  },
+  {
+    "question_text": "What is the turnaround SLA for INS-4402?",
+    "expected_status": "VERIFIED",
+    "expected_substrings": [
+      "48 hours"
+    ],
+    "relevant_substrings": [
+      "INS-4402"
+    ],
+    "is_negative_control": false
+  },
+  {
+    "question_text": "What is the certification code on Annex B?",
+    "expected_status": "VERIFIED",
+    "expected_substrings": [
+      "NW-2026-OK"
+    ],
+    "relevant_substrings": [
+      "NW-2026-OK"
+    ],
+    "is_negative_control": false
+  },
+  {
+    "question_text": "What is the Mars Orbital Depot budget for 2032?",
+    "expected_status": "UNSUPPORTED",
+    "expected_substrings": [],
+    "relevant_substrings": [],
+    "is_negative_control": true
+  }
+]

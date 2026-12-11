@@ -253,7 +253,7 @@ def test_malware_scanner_fail_closed_when_unreachable(tmp_path: Path) -> None:
     bad_settings = Settings(
         clamd_host="127.0.0.1",
         clamd_port=39999,
-        clamd_timeout_sec=1.0,
+        clamav_timeout_seconds=1.0,
         data_dir=tmp_path,
         raw_attachments_dir=tmp_path / "raw",
         quarantine_dir=tmp_path / "quarantine",
@@ -401,7 +401,7 @@ def test_end_to_end_step1_postgres_and_clamav(tmp_path: Path) -> None:
             settings=Settings(
                 clamd_host="127.0.0.1",
                 clamd_port=39998,
-                clamd_timeout_sec=1.0,
+                clamav_timeout_seconds=1.0,
                 data_dir=tmp_path,
                 raw_attachments_dir=tmp_path / "raw",
                 quarantine_dir=tmp_path / "quarantine",
@@ -538,3 +538,39 @@ def test_multi_eml_and_multi_pdf_thread_relationships(tmp_path: Path) -> None:
         assert by_name["quote_v1.pdf"]["attached_by_rfc_message_id"] == id1
         assert by_name["quote_v2.pdf"]["attached_by_rfc_message_id"] == id3
         assert map2[id2] is not None
+
+
+def test_clamav_timeout_config_and_large_pdf_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify CLAMAV_TIMEOUT_SECONDS=60 default/override and clean >25M PDF scan."""
+    monkeypatch.delenv("CLAMAV_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("CLAMD_TIMEOUT_SEC", raising=False)
+    default_settings = Settings(_env_file=None)
+    assert default_settings.clamav_timeout_seconds == 60.0
+
+    monkeypatch.setenv("CLAMAV_TIMEOUT_SECONDS", "75")
+    override_settings = Settings(_env_file=None)
+    assert override_settings.clamav_timeout_seconds == 75.0
+
+    # Build a valid clean PDF exceeding the 25M default StreamMaxLength (~30 MiB).
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), "Large clean attachment verification", fontsize=12)
+    base_pdf = doc.tobytes()
+    padding_target = 30 * 1024 * 1024
+    line = b"% clean pdf padding 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\n"
+    padding = b"\n" + (line * ((padding_target // len(line)) + 1))
+    large_pdf = base_pdf.replace(b"%%EOF", padding + b"%%EOF", 1)
+    assert len(large_pdf) > 25 * 1024 * 1024
+
+    scanner = ClamAVScanner(
+        settings=Settings(
+            _env_file=None,
+            data_dir=tmp_path,
+            raw_attachments_dir=tmp_path / "raw",
+            quarantine_dir=tmp_path / "quarantine",
+        )
+    )
+    receipt = scanner.scan_bytes(large_pdf, filename="large_clean.pdf", raise_on_infected=True)
+    assert receipt.verdict == "CLEAN"
+    assert receipt.signature is None

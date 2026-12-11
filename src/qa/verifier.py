@@ -365,6 +365,20 @@ _QUESTION_STOPWORDS = {
 _MONEY_VAL_RE = re.compile(r"[-+]?\$?\d[\d,]*(?:\.\d+)?%?")
 
 
+def _strip_question_sentences(text: str) -> str:
+    """Remove interrogative sentences and email metadata headers so questions never self-cite as evidence."""
+    kept_lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("[Email #"):
+            continue
+        sents = re.split(r"(?<=[.?!])\s+", line)
+        non_q = [s for s in sents if s.strip() and not s.strip().endswith("?")]
+        if non_q:
+            kept_lines.append(" ".join(non_q))
+    return "\n".join(kept_lines)
+
+
 def _deterministic_synthesize(
     question_text: str,
     retrieval: RetrievalResult,
@@ -383,22 +397,44 @@ def _deterministic_synthesize(
         for tok in re.findall(r"[a-z0-9][a-z0-9._-]{1,}", question_text.lower())
         if tok not in _QUESTION_STOPWORDS
     }
+    id_or_year_tokens = {
+        t.lower()
+        for t in re.findall(r"\b[A-Z]{2,}-\d[\w-]*\b|\b\d{4}\b", question_text)
+    }
+    named_entities = {
+        w.lower()
+        for w in re.findall(r"(?<!^)(?<!\.\s)\b[A-Z][a-z]{2,}\b", question_text)
+        if w.lower() not in _QUESTION_STOPWORDS
+    }
 
-    # Score retrieved chunks by keyword/exact overlap against question tokens
+    # Score retrieved chunks by keyword/exact overlap against non-question evidence
     best_chunks = []
     for ch in retrieval.chunks:
-        corpus = ch.content_text.lower()
+        base_text = (
+            _strip_question_sentences(ch.content_text)
+            if ch.chunk_type == "email_message"
+            else ch.content_text
+        )
+        corpus = base_text.lower()
         if ch.parent_table is not None:
             corpus += " " + ch.parent_table.markdown_text.lower()
-        hits = sum(1 for tok in q_tokens if tok in corpus)
-        exact_boost = 2 if "exact" in ch.matched_signals else 0
-        best_chunks.append((hits + exact_boost, ch.rerank_score, ch))
+        token_hits = sum(1 for tok in q_tokens if tok in corpus)
+        exact_boost = 2 if ("exact" in ch.matched_signals and token_hits > 0) else 0
+        best_chunks.append((token_hits, token_hits + exact_boost, ch.rerank_score, base_text, corpus, ch))
 
-    best_chunks.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    top_hits, _, top_chunk = best_chunks[0]
+    best_chunks.sort(key=lambda item: (item[1], item[2]), reverse=True)
+    top_tok_hits, _, _, _, _, top_chunk = best_chunks[0]
 
-    # Abstain when zero meaningful query terms appear in any retrieved chunk
-    if q_tokens and top_hits == 0:
+    # Combine top matching evidence to verify coverage of key entities/identifiers
+    positive_chunks = [item for item in best_chunks[:2] if item[0] > 0]
+    combined_corpus = " ".join(item[4] for item in positive_chunks)
+    combined_hits = sum(1 for tok in q_tokens if tok in combined_corpus)
+    min_required_hits = 1 if len(q_tokens) <= 1 else max(2, int(len(q_tokens) * 0.45 + 0.5))
+
+    missing_ids = any(tok not in combined_corpus for tok in id_or_year_tokens)
+    missing_entities = bool(named_entities) and not any(ent in combined_corpus for ent in named_entities)
+
+    if q_tokens and (top_tok_hits == 0 or combined_hits < min_required_hits or missing_ids or missing_entities):
         return CandidateAnswer(
             question_text=question_text,
             answer_text="No evidence in the email thread or attached PDFs matches the requested topic.",
@@ -407,13 +443,18 @@ def _deterministic_synthesize(
         )
 
     # Extract concise matching line(s) and verbatim reported values
-    cited_ids = [ch.chunk_id for _, _, ch in best_chunks[:2] if _ > 0] or [top_chunk.chunk_id]
+    cited_ids = [item[5].chunk_id for item in positive_chunks] or [top_chunk.chunk_id]
     evidence_lines: list[str] = []
     reported_values: list[ReportedValue] = []
 
     for cid in cited_ids:
         chunk_obj = next(c for c in retrieval.chunks if c.chunk_id == cid)
-        lines = [ln.strip() for ln in chunk_obj.content_text.splitlines() if ln.strip() and not ln.startswith("[Section:")]
+        raw_ev_text = (
+            _strip_question_sentences(chunk_obj.content_text)
+            if chunk_obj.chunk_type == "email_message"
+            else chunk_obj.content_text
+        )
+        lines = [ln.strip() for ln in raw_ev_text.splitlines() if ln.strip() and not ln.startswith("[Section:")]
         matching_lines = [
             ln for ln in lines
             if any(tok in ln.lower() for tok in q_tokens)

@@ -1,0 +1,894 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Email-to-Answer Intelligence Subsystem</title>
+  <style>
+    :root {
+      --bg: #f4f6f9;
+      --surface: #ffffff;
+      --surface-alt: #f8fafc;
+      --border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #1d4ed8;
+      --accent-soft: #eff6ff;
+      --ok-bg: #dcfce7;
+      --ok-fg: #166534;
+      --warn-bg: #fef3c7;
+      --warn-fg: #92400e;
+      --err-bg: #fee2e2;
+      --err-fg: #991b1b;
+      --radius: 10px;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 1rem 1.5rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 1.2rem;
+      font-weight: 700;
+    }
+    .brand p {
+      margin: 0.15rem 0 0;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    .thread-controls {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      flex-wrap: wrap;
+    }
+    label { font-size: 0.875rem; font-weight: 600; }
+    select, input[type="text"], textarea {
+      font: inherit;
+      font-size: max(1rem, 0.95rem);
+      padding: 0.5rem 0.75rem;
+      border: 1px solid #64748b;
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--text);
+      min-height: 40px;
+    }
+    button {
+      font: inherit;
+      cursor: pointer;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      padding: 0.5rem 0.9rem;
+      min-height: 40px;
+      font-weight: 600;
+      background: var(--surface-alt);
+      color: var(--text);
+      border-color: var(--border);
+    }
+    button.primary {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: var(--accent);
+    }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, .table-wrapper:focus-visible {
+      outline: 3px solid #0b57d0;
+      outline-offset: 2px;
+    }
+    main {
+      max-width: 1240px;
+      margin: 1.25rem auto;
+      padding: 0 1rem 2.5rem;
+    }
+    .tablist {
+      display: flex;
+      overflow-x: auto;
+      gap: 0.25rem;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+      padding: 0 0.75rem;
+      border-radius: var(--radius) var(--radius) 0 0;
+    }
+    .tablist button[role="tab"] {
+      position: relative;
+      border: none;
+      background: transparent;
+      border-radius: 0;
+      padding: 0.85rem 1rem;
+      flex: none;
+      color: var(--muted);
+    }
+    .tablist button[role="tab"][aria-selected="true"] {
+      color: var(--accent);
+    }
+    .tablist button[role="tab"][aria-selected="true"]::after {
+      content: "";
+      position: absolute;
+      inset: auto 0 0 0;
+      border-block-end: 3px solid var(--accent);
+    }
+    .panel-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-top: none;
+      border-radius: 0 0 var(--radius) var(--radius);
+      padding: 1.25rem;
+      box-shadow: var(--shadow);
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 1rem;
+      margin-top: 1rem;
+    }
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 0.75rem;
+      margin-top: 0.75rem;
+    }
+    .card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.9rem 1rem;
+    }
+    .card h3, .card h4 {
+      margin: 0 0 0.5rem;
+      font-size: 0.95rem;
+    }
+    .stat-num {
+      font-size: 1.5rem;
+      font-weight: 700;
+      margin: 0.15rem 0;
+    }
+    .dropzone {
+      border: 2px dashed #64748b;
+      border-radius: 8px;
+      padding: 1.5rem;
+      text-align: center;
+      background: var(--surface-alt);
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .dropzone.dragover {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      border: 1px solid transparent;
+    }
+    .badge.ok { background: var(--ok-bg); color: var(--ok-fg); border-color: #86efac; }
+    .badge.warn { background: var(--warn-bg); color: var(--warn-fg); border-color: #fcd34d; }
+    .badge.err { background: var(--err-bg); color: var(--err-fg); border-color: #fca5a5; }
+    .badge.neutral { background: #e2e8f0; color: #1e293b; border-color: #cbd5e1; }
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: min(460px, 70vh);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      margin-top: 0.75rem;
+    }
+    table {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 0.86rem;
+    }
+    thead th {
+      position: sticky;
+      inset-block-start: 0;
+      background: #f1f5f9;
+      z-index: 1;
+      text-align: left;
+      padding: 0.55rem 0.65rem;
+      border-bottom: 1px solid var(--border);
+    }
+    tbody td {
+      padding: 0.5rem 0.65rem;
+      border-bottom: 1px solid #e2e8f0;
+      vertical-align: top;
+    }
+    .status-banner {
+      margin: 0.75rem 0 0;
+      padding: 0.6rem 0.85rem;
+      border-radius: 6px;
+      background: var(--accent-soft);
+      border: 1px solid #bfdbfe;
+      font-size: 0.9rem;
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; }
+    .stack { display: flex; flex-direction: column; gap: 0.75rem; }
+    .row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
+    pre.code-box {
+      margin: 0.4rem 0 0;
+      padding: 0.6rem;
+      background: #0f172a;
+      color: #e2e8f0;
+      border-radius: 6px;
+      overflow-x: auto;
+      font-size: 0.8rem;
+      white-space: pre-wrap;
+    }
+    details { margin-top: 0.5rem; }
+    summary { cursor: pointer; font-weight: 600; font-size: 0.88rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Autonomous Email-to-Answer Intelligence</h1>
+      <p>R01–R07 Security-Gated PDF Extraction, Hybrid RRF Retrieval &amp; Deterministic AST Verification</p>
+    </div>
+    <div class="thread-controls">
+      <label for="thread-select">Active Thread</label>
+      <select id="thread-select" name="thread_id">
+        <option value="">No ingested threads yet</option>
+      </select>
+      <button type="button" id="refresh-threads-btn">Refresh</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="global-status" class="status-banner" role="status" aria-live="polite">
+      Ready. Upload one or more <code>.eml</code> files or select an existing thread.
+    </div>
+
+    <div class="tablist" role="tablist" aria-label="Subsystem views" style="margin-top: 1rem;">
+      <button type="button" role="tab" id="tab-ingest" aria-selected="true" tabindex="0">1. Ingest &amp; Profile</button>
+      <button type="button" role="tab" id="tab-thread" aria-selected="false" tabindex="-1">2. Email Thread &amp; Directives</button>
+      <button type="button" role="tab" id="tab-storage" aria-selected="false" tabindex="-1">3. Storage &amp; Readback</button>
+      <button type="button" role="tab" id="tab-qa" aria-selected="false" tabindex="-1">4. Ask &amp; Verified Answers</button>
+    </div>
+
+    <!-- Tab 1: Ingest & Profile -->
+    <section role="tabpanel" id="panel-ingest" aria-labelledby="tab-ingest" tabindex="0">
+      <div class="panel-card">
+        <form id="ingest-form" aria-labelledby="ingest-heading">
+          <h2 id="ingest-heading" style="margin-top: 0; font-size: 1.05rem;">Upload .eml Thread Files</h2>
+          <div id="dropzone" class="dropzone">
+            <p style="margin: 0 0 0.6rem;">Drag and drop <code>.eml</code> files here, or choose files from disk.</p>
+            <label for="eml-file-input" style="display: inline-block; margin-bottom: 0.5rem;">Select .eml file(s)</label><br />
+            <input id="eml-file-input" name="files" type="file" accept=".eml,message/rfc822" multiple required />
+            <div style="margin-top: 0.85rem;">
+              <button type="submit" id="ingest-submit-btn" class="primary">Run R01–R05 Ingest &amp; Thread Resolution</button>
+            </div>
+          </div>
+        </form>
+
+        <div class="grid-4" id="ingest-kpis"></div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>ClamAV Security Receipts</h3>
+            <div id="clamav-receipts" class="stack"></div>
+          </div>
+          <div class="card">
+            <h3>PageProfiler &amp; ExtractionRouter Breakdown</h3>
+            <div id="profiler-router-summary" class="stack"></div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top: 1rem;">
+          <h3>Stage Telemetry &amp; AI Cost (<code>ai_call_logs</code>)</h3>
+          <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="telemetry-caption">
+            <table>
+              <caption id="telemetry-caption" style="padding: 0.5rem; font-weight: 600; text-align: left;">Stage execution metrics</caption>
+              <thead>
+                <tr>
+                  <th>Stage</th>
+                  <th>Provider</th>
+                  <th>Model</th>
+                  <th>Calls</th>
+                  <th>Input Tokens</th>
+                  <th>Output Tokens</th>
+                  <th>Latency (ms)</th>
+                  <th>Cost (USD)</th>
+                </tr>
+              </thead>
+              <tbody id="telemetry-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Email Thread & Directives -->
+    <section role="tabpanel" id="panel-thread" aria-labelledby="tab-thread" hidden>
+      <div class="panel-card">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Active Constraints</h3>
+            <div id="active-constraints-list" class="stack"></div>
+          </div>
+          <div class="card">
+            <h3>Superseded Instructions &amp; Ambiguities</h3>
+            <div id="superseded-ambiguities-list" class="stack"></div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top: 1rem;">
+          <h3>Extracted Email Questions &amp; Thread Facts</h3>
+          <div id="extracted-questions-list" class="stack"></div>
+        </div>
+
+        <div class="card" style="margin-top: 1rem;">
+          <h3>Chronological UTC Messages</h3>
+          <div id="thread-messages-list" class="stack"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Storage & Post-Restart Readback -->
+    <section role="tabpanel" id="panel-storage" aria-labelledby="tab-storage" hidden>
+      <div class="panel-card">
+        <div class="row-actions" style="justify-content: space-between;">
+          <div>
+            <h2 style="margin: 0; font-size: 1.05rem;">Database Storage &amp; Post-Restart Readback Parity</h2>
+            <p style="margin: 0.2rem 0 0; font-size: 0.85rem; color: var(--muted);">
+              Verifies on-disk PDF SHA-256, <code>COUNT(page_manifest) == physical_page_count</code>, and stored vs. indexed chunk IDs.
+            </p>
+          </div>
+          <button type="button" id="verify-readback-btn" class="primary">Verify Readback</button>
+        </div>
+
+        <div id="readback-result-box" class="grid-2"></div>
+
+        <div class="card" style="margin-top: 1rem;">
+          <div class="row-actions" style="justify-content: space-between;">
+            <h3 style="margin: 0;">Page Manifest (1..N)</h3>
+            <div class="row-actions">
+              <label for="manifest-status-filter">Status filter</label>
+              <select id="manifest-status-filter">
+                <option value="all">All statuses</option>
+                <option value="completed">completed</option>
+                <option value="escalated">escalated</option>
+                <option value="partially_completed">partially_completed</option>
+                <option value="needs_review">needs_review</option>
+                <option value="failed">failed</option>
+                <option value="pending">pending</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="manifest-caption">
+            <table>
+              <caption id="manifest-caption" style="padding: 0.5rem; font-weight: 600; text-align: left;">Physical page profiling and routing manifest</caption>
+              <thead>
+                <tr>
+                  <th>Attachment</th>
+                  <th>Page</th>
+                  <th>Type</th>
+                  <th>Native Chars</th>
+                  <th>Vectors</th>
+                  <th>Img Ratio</th>
+                  <th>Angle</th>
+                  <th>Tool</th>
+                  <th>VLM</th>
+                  <th>Ink Cov</th>
+                  <th>Conf</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="manifest-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 4: Ask & Verified Answers -->
+    <section role="tabpanel" id="panel-qa" aria-labelledby="tab-qa" hidden>
+      <div class="panel-card">
+        <div class="row-actions" style="justify-content: space-between;">
+          <h2 style="margin: 0; font-size: 1.05rem;">Email &amp; Ad-Hoc Question Answering</h2>
+          <button type="button" id="answer-all-btn" class="primary">Answer All Email Questions</button>
+        </div>
+
+        <form id="ask-form" aria-labelledby="ask-heading" class="card" style="margin-top: 1rem;">
+          <h3 id="ask-heading" style="margin-top: 0;">Ask an Ad-Hoc Question</h3>
+          <div class="stack">
+            <div>
+              <label for="adhoc-question-input">Question</label><br />
+              <textarea id="adhoc-question-input" name="question_text" rows="2" style="width: 100%; margin-top: 0.3rem;" required></textarea>
+            </div>
+            <div class="row-actions" style="justify-content: space-between;">
+              <div>
+                <input type="checkbox" id="use-reranker-checkbox" name="use_reranker" checked />
+                <label for="use-reranker-checkbox">Use local BAAI/bge-reranker-base cross-encoder</label>
+              </div>
+              <button type="submit" id="ask-submit-btn" class="primary">Ask &amp; Verify</button>
+            </div>
+          </div>
+        </form>
+
+        <div id="answers-list" class="stack" style="margin-top: 1rem;"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const state = {
+      threadId: null,
+      manifestRows: [],
+      answers: [],
+    };
+
+    const statusEl = document.getElementById('global-status');
+    const threadSelect = document.getElementById('thread-select');
+    const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+    const panels = Array.from(document.querySelectorAll('[role="tabpanel"]'));
+
+    function setStatus(msg) {
+      statusEl.textContent = msg;
+    }
+
+    function el(tag, attrs = {}, text = null) {
+      const node = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === 'class') node.className = v;
+        else node.setAttribute(k, String(v));
+      }
+      if (text !== null && text !== undefined) {
+        node.textContent = String(text);
+      }
+      return node;
+    }
+
+    function makeBadge(text, variant = 'neutral') {
+      return el('span', { class: `badge ${variant}` }, text);
+    }
+
+    function clearAndAppend(container, nodes) {
+      container.replaceChildren(...nodes);
+    }
+
+    // Accessible tab switching + ArrowLeft/ArrowRight keyboard support
+    function activateTab(tabBtn) {
+      const targetId = tabBtn.id.replace('tab-', 'panel-');
+      for (const t of tabs) {
+        const selected = t === tabBtn;
+        t.setAttribute('aria-selected', selected ? 'true' : 'false');
+        t.setAttribute('tabindex', selected ? '0' : '-1');
+      }
+      for (const p of panels) {
+        const active = p.id === targetId;
+        p.hidden = !active;
+        if (active) p.setAttribute('tabindex', '0');
+        else p.removeAttribute('tabindex');
+      }
+    }
+
+    tabs.forEach((tab, idx) => {
+      tab.addEventListener('click', () => activateTab(tab));
+      tab.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          e.preventDefault();
+          const dir = e.key === 'ArrowRight' ? 1 : -1;
+          const next = tabs[(idx + dir + tabs.length) % tabs.length];
+          next.focus();
+          activateTab(next);
+        }
+      });
+    });
+
+    async function fetchJson(url, options = {}) {
+      const resp = await fetch(url, options);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.detail || `HTTP ${resp.status}`);
+      }
+      return data;
+    }
+
+    async function loadThreads(selectThreadId = null) {
+      const data = await fetchJson('/api/threads');
+      const threads = data.threads || [];
+      if (threads.length === 0) {
+        clearAndAppend(threadSelect, [el('option', { value: '' }, 'No ingested threads yet')]);
+        state.threadId = null;
+        return;
+      }
+      const opts = threads.map((t) =>
+        el(
+          'option',
+          { value: t.thread_id },
+          `${t.subject || '(no subject)'} — ${t.source_count} PDF(s), ${t.message_count} msg(s) [${t.thread_id.slice(0, 8)}]`
+        )
+      );
+      clearAndAppend(threadSelect, opts);
+      state.threadId = selectThreadId || state.threadId || threads[0].thread_id;
+      threadSelect.value = state.threadId;
+      await refreshActiveThread();
+    }
+
+    async function refreshActiveThread() {
+      if (!state.threadId) return;
+      const tid = state.threadId;
+      const [statusData, dirData, telData] = await Promise.all([
+        fetchJson(`/api/threads/${tid}/status`),
+        fetchJson(`/api/threads/${tid}/directives`),
+        fetchJson(`/api/threads/${tid}/telemetry`),
+      ]);
+      renderStatusAndTelemetry(statusData, telData);
+      renderDirectives(dirData);
+      renderManifestTable();
+    }
+
+    function renderStatusAndTelemetry(statusData, telData) {
+      const parity = statusData.chunk_parity || {};
+      const kpis = [
+        ['PDF Sources', String((statusData.sources || []).length)],
+        ['Pages Profiled', String((statusData.page_manifest || []).length)],
+        ['VLM Escalations', String(statusData.escalated_to_vlm_count || 0)],
+        ['Chunks (Stored/Idx)', `${parity.stored_count || 0} / ${parity.indexed_count || 0}`],
+      ].map(([label, val]) => {
+        const card = el('div', { class: 'card' });
+        card.append(el('div', { style: 'font-size:0.8rem;color:var(--muted);' }, label));
+        card.append(el('div', { class: 'stat-num' }, val));
+        return card;
+      });
+      clearAndAppend(document.getElementById('ingest-kpis'), kpis);
+
+      const receiptsEl = document.getElementById('clamav-receipts');
+      const receipts = statusData.scan_receipts || [];
+      if (receipts.length === 0) {
+        clearAndAppend(receiptsEl, [el('p', {}, 'No PDF attachment scan receipts for this thread.')]);
+      } else {
+        clearAndAppend(
+          receiptsEl,
+          receipts.map((r) => {
+            const box = el('div', { style: 'border-bottom:1px solid #e2e8f0;padding-bottom:0.45rem;' });
+            const variant = r.verdict === 'CLEAN' ? 'ok' : r.verdict === 'INFECTED' ? 'err' : 'warn';
+            box.append(makeBadge(r.verdict, variant), el('strong', { style: 'margin-left:0.5rem;' }, r.attachment_filename));
+            box.append(el('div', { class: 'mono', style: 'margin-top:0.2rem;color:var(--muted);' }, r.engine_version));
+            if (r.signature) box.append(el('div', { class: 'mono' }, `Signature: ${r.signature}`));
+            if (r.quarantine_path) box.append(el('div', { class: 'mono' }, `Quarantined: ${r.quarantine_path}`));
+            return box;
+          })
+        );
+      }
+
+      const prEl = document.getElementById('profiler-router-summary');
+      const pCounts = Object.entries(statusData.page_profiler_counts || {}).map(([k, v]) => `${k}: ${v}`).join(', ') || 'none';
+      const rCounts = Object.entries(statusData.extraction_router_tool_counts || {}).map(([k, v]) => `${k}: ${v}`).join(', ') || 'none';
+      const sCounts = Object.entries(statusData.page_status_counts || {}).map(([k, v]) => `${k}: ${v}`).join(', ') || 'none';
+      clearAndAppend(prEl, [
+        el('div', {}, `Page types: ${pCounts}`),
+        el('div', {}, `Selected tools: ${rCounts}`),
+        el('div', {}, `Page statuses: ${sCounts}`),
+        el('div', {}, `Max chunk tokens: ${parity.max_token_count || 0} / 420`),
+      ]);
+
+      const telTbody = document.getElementById('telemetry-tbody');
+      const rows = (telData.stages || []).map((s) => {
+        const tr = el('tr');
+        tr.append(
+          el('td', { class: 'mono' }, s.stage),
+          el('td', {}, s.provider),
+          el('td', { class: 'mono' }, s.model),
+          el('td', {}, s.calls),
+          el('td', {}, s.input_tokens),
+          el('td', {}, s.output_tokens),
+          el('td', {}, s.latency_ms),
+          el('td', { class: 'mono' }, `$${s.estimated_cost_usd}`)
+        );
+        return tr;
+      });
+      const tot = telData.totals || {};
+      const totRow = el('tr', { style: 'font-weight:700;background:#f8fafc;' });
+      totRow.append(
+        el('td', {}, 'TOTAL'),
+        el('td', {}, ''),
+        el('td', {}, ''),
+        el('td', {}, tot.calls ?? 0),
+        el('td', {}, tot.input_tokens ?? 0),
+        el('td', {}, tot.output_tokens ?? 0),
+        el('td', {}, tot.latency_ms ?? 0),
+        el('td', { class: 'mono' }, `$${tot.estimated_cost_usd || '0.000000'}`)
+      );
+      rows.push(totRow);
+      clearAndAppend(telTbody, rows);
+
+      state.manifestRows = statusData.page_manifest || [];
+    }
+
+    function renderDirectives(dirData) {
+      const res = dirData.resolution || {};
+      const acEl = document.getElementById('active-constraints-list');
+      const ac = res.active_constraints || [];
+      clearAndAppend(
+        acEl,
+        ac.length
+          ? ac.map((c) => {
+              const d = el('div', { style: 'border-left:3px solid var(--accent);padding-left:0.6rem;' });
+              d.append(el('div', {}, `[Msg #${c.source_message_seq}] ${c.rule_text}`));
+              if ((c.excluded_terms || []).length) {
+                d.append(el('div', { class: 'mono', style: 'color:var(--err-fg);' }, `Excluded: ${c.excluded_terms.join(', ')}`));
+              }
+              return d;
+            })
+          : [el('p', {}, 'No active constraints detected.')]
+      );
+
+      const saEl = document.getElementById('superseded-ambiguities-list');
+      const saNodes = [];
+      for (const s of res.superseded_instructions || []) {
+        const d = el('div', {});
+        d.append(makeBadge(`Superseded #${s.earlier_seq} -> #${s.superseded_by_seq}`, 'warn'));
+        d.append(el('div', {}, s.earlier_text));
+        saNodes.push(d);
+      }
+      for (const a of res.ambiguities || []) {
+        const d = el('div', {});
+        d.append(makeBadge(`Ambiguity (Msgs ${(a.conflicting_messages || []).join(', ')})`, 'err'));
+        d.append(el('div', {}, a.description));
+        saNodes.push(d);
+      }
+      if (saNodes.length === 0) saNodes.push(el('p', {}, 'No superseded instructions or ambiguities flagged.'));
+      clearAndAppend(saEl, saNodes);
+
+      const eqEl = document.getElementById('extracted-questions-list');
+      const qNodes = (res.extracted_questions || []).map((q) => {
+        const d = el('div', {});
+        d.append(makeBadge(`Q from Msg #${q.source_message_seq}`, 'neutral'), el('span', { style: 'margin-left:0.5rem;' }, q.question_text));
+        return d;
+      });
+      for (const f of res.thread_facts || []) {
+        qNodes.push(el('div', { style: 'color:var(--muted);' }, `Fact [Msg #${f.source_message_seq}]: ${f.fact_text}`));
+      }
+      if (qNodes.length === 0) qNodes.push(el('p', {}, 'No questions or thread facts extracted.'));
+      clearAndAppend(eqEl, qNodes);
+
+      const msgsEl = document.getElementById('thread-messages-list');
+      clearAndAppend(
+        msgsEl,
+        (dirData.messages || []).map((m) => {
+          const card = el('div', { class: 'card' });
+          card.append(el('div', { style: 'font-weight:700;' }, `#${m.sequence_num} | ${m.sender || 'Unknown'} | UTC: ${m.sent_at_utc || 'n/a'}`));
+          card.append(el('div', { class: 'mono', style: 'color:var(--muted);margin-bottom:0.4rem;' }, m.rfc_message_id || ''));
+          card.append(el('div', { style: 'white-space:pre-wrap;' }, m.body_text));
+          return card;
+        })
+      );
+    }
+
+    function renderManifestTable() {
+      const filter = document.getElementById('manifest-status-filter').value;
+      const filtered = state.manifestRows.filter((r) => filter === 'all' || r.status === filter);
+      const tbody = document.getElementById('manifest-tbody');
+      clearAndAppend(
+        tbody,
+        filtered.map((r) => {
+          const tr = el('tr');
+          tr.append(
+            el('td', {}, r.attachment_filename),
+            el('td', {}, r.physical_page_num),
+            el('td', { class: 'mono' }, r.page_type),
+            el('td', {}, r.native_text_chars),
+            el('td', {}, r.vector_drawing_count),
+            el('td', {}, Number(r.embedded_image_area_ratio || 0).toFixed(3)),
+            el('td', {}, `${r.orientation_angle}°`),
+            el('td', { class: 'mono' }, r.selected_tool || ''),
+            el('td', {}, r.escalated_to_vlm ? 'Yes' : 'No'),
+            el('td', {}, r.ink_coverage_ratio != null ? Number(r.ink_coverage_ratio).toFixed(3) : ''),
+            el('td', {}, r.confidence != null ? Number(r.confidence).toFixed(2) : ''),
+            el('td', {}, r.status)
+          );
+          return tr;
+        })
+      );
+    }
+
+    document.getElementById('manifest-status-filter').addEventListener('change', renderManifestTable);
+
+    function renderAnswers(items) {
+      const container = document.getElementById('answers-list');
+      if (!items.length) {
+        clearAndAppend(container, [el('p', {}, 'No answers yet. Click "Answer All Email Questions" or submit an ad-hoc question above.')]);
+        return;
+      }
+      clearAndAppend(
+        container,
+        items.map((item) => {
+          const ans = item.answer;
+          const card = el('article', { class: 'card' });
+          const header = el('div', { class: 'row-actions', style: 'justify-content:space-between;' });
+          const title = el('h4', { style: 'margin:0;font-size:1rem;' }, ans.question_text);
+          const badges = el('div', { class: 'row-actions' });
+          badges.append(
+            makeBadge(ans.status, ans.status === 'VERIFIED' ? 'ok' : 'err'),
+            makeBadge(ans.origin, 'neutral')
+          );
+          header.append(title, badges);
+          card.append(header);
+          card.append(el('p', { style: 'margin:0.6rem 0;' }, ans.answer_text));
+
+          if (ans.calculated_result) {
+            const calcBox = el('div', { class: 'card', style: 'background:var(--surface);margin-top:0.5rem;' });
+            calcBox.append(el('strong', {}, 'AST Decimal Math Trace'));
+            calcBox.append(el('div', { class: 'mono' }, `Expression: ${ans.calculated_result.expression}`));
+            calcBox.append(el('div', { class: 'mono' }, `Reported operands: ${JSON.stringify(ans.calculated_result.reported_operands)}`));
+            calcBox.append(el('div', { class: 'mono' }, `Calculated: ${ans.calculated_result.calculated_value} ${ans.calculated_result.unit || ''}`));
+            card.append(calcBox);
+          }
+
+          const vc = ans.verifier_checks || {};
+          const checksRow = el('div', { class: 'row-actions', style: 'margin-top:0.6rem;' });
+          for (const [k, ok] of Object.entries(vc.checks || {})) {
+            checksRow.append(makeBadge(`${k}: ${ok ? 'PASS' : 'FAIL'}`, ok ? 'ok' : 'err'));
+          }
+          card.append(checksRow);
+          if ((vc.failure_reasons || []).length) {
+            card.append(el('div', { class: 'mono', style: 'color:var(--err-fg);margin-top:0.35rem;' }, `Failures: ${vc.failure_reasons.join('; ')}`));
+          }
+
+          if ((item.evidence || []).length) {
+            const det = el('details');
+            det.append(el('summary', {}, `Source Evidence (${item.evidence.length} cited chunk(s))`));
+            for (const ev of item.evidence) {
+              const evDiv = el('div', { style: 'margin-top:0.45rem;padding:0.5rem;border:1px solid var(--border);border-radius:6px;background:var(--surface);' });
+              evDiv.append(el('div', { class: 'mono', style: 'color:var(--muted);' }, `${ev.attachment_filename || 'email_message'} | page ${ev.physical_page_num ?? '-'} | ${ev.chunk_type} | ${ev.chunk_id}`));
+              evDiv.append(el('pre', { class: 'code-box' }, ev.content_text));
+              if (ev.parent_table_markdown) {
+                evDiv.append(el('pre', { class: 'code-box' }, ev.parent_table_markdown));
+              }
+              det.append(evDiv);
+            }
+            card.append(det);
+          }
+          return card;
+        })
+      );
+    }
+
+    // Drag & drop + form submit for /api/ingest
+    const dropzone = document.getElementById('dropzone');
+    const fileInput = document.getElementById('eml-file-input');
+    dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('dragover'); });
+    dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+    dropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('dragover');
+      if (e.dataTransfer && e.dataTransfer.files.length) {
+        fileInput.files = e.dataTransfer.files;
+      }
+    });
+
+    document.getElementById('ingest-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!fileInput.files || !fileInput.files.length) return;
+      const btn = document.getElementById('ingest-submit-btn');
+      btn.disabled = true;
+      setStatus('Ingesting .eml file(s): ClamAV scan -> PageProfiler -> 3-stage Extraction -> BGE Indexing -> ThreadResolver...');
+      try {
+        const fd = new FormData();
+        for (const f of fileInput.files) fd.append('files', f);
+        const summary = await fetchJson('/api/ingest', { method: 'POST', body: fd });
+        setStatus(`Ingested thread ${summary.thread_id} (${summary.message_count} messages, ${summary.chunk_count} chunks, ${summary.quarantined_count} quarantined).`);
+        await loadThreads(summary.thread_id);
+      } catch (err) {
+        setStatus(`Ingest failed: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    threadSelect.addEventListener('change', async () => {
+      state.threadId = threadSelect.value || null;
+      state.answers = [];
+      renderAnswers([]);
+      await refreshActiveThread();
+    });
+    document.getElementById('refresh-threads-btn').addEventListener('click', () => loadThreads(state.threadId));
+
+    document.getElementById('verify-readback-btn').addEventListener('click', async () => {
+      if (!state.threadId) return;
+      setStatus('Running live verify-readback (disk SHA-256 + page_manifest + chunk parity)...');
+      try {
+        const rep = await fetchJson(`/api/threads/${state.threadId}/verify-readback`, { method: 'POST' });
+        const summaryCard = el('div', { class: 'card' });
+        summaryCard.append(makeBadge(rep.passed ? 'READBACK PASSED' : 'READBACK FAILED', rep.passed ? 'ok' : 'err'));
+        summaryCard.append(el('div', { style: 'margin-top:0.5rem;' }, `Stored chunks: ${(rep.stored_chunk_ids || []).length} | Indexed chunks: ${(rep.indexed_chunk_ids || []).length}`));
+        summaryCard.append(el('div', {}, `Email chunks: ${rep.email_chunk_count} | Max tokens: ${rep.max_token_count} / 420`));
+        if ((rep.errors || []).length) summaryCard.append(el('div', { class: 'mono', style: 'color:var(--err-fg);' }, rep.errors.join('; ')));
+
+        const srcCard = el('div', { class: 'card' });
+        srcCard.append(el('h4', {}, 'PDF Source Disk Parity'));
+        for (const sr of rep.source_reports || []) {
+          const line = el('div', { style: 'margin-bottom:0.4rem;' });
+          line.append(makeBadge(sr.sha256_match && sr.page_count_match && sr.chunk_parity_match ? 'PARITY OK' : 'MISMATCH', sr.sha256_match && sr.page_count_match && sr.chunk_parity_match ? 'ok' : 'err'));
+          line.append(el('span', { style: 'margin-left:0.5rem;' }, `${sr.attachment_filename} (${sr.manifest_page_count}/${sr.physical_page_count} pages, ${sr.indexed_chunk_count} chunks)`));
+          srcCard.append(line);
+        }
+        clearAndAppend(document.getElementById('readback-result-box'), [summaryCard, srcCard]);
+        setStatus(`Readback check complete: ${rep.passed ? '100% parity verified' : 'mismatch detected'}.`);
+      } catch (err) {
+        setStatus(`Verify-readback error: ${err.message}`);
+      }
+    });
+
+    document.getElementById('answer-all-btn').addEventListener('click', async () => {
+      if (!state.threadId) return;
+      const btn = document.getElementById('answer-all-btn');
+      btn.disabled = true;
+      const useReranker = document.getElementById('use-reranker-checkbox').checked;
+      setStatus('Answering all extracted email questions...');
+      try {
+        const res = await fetchJson(`/api/threads/${state.threadId}/answer-all?use_reranker=${useReranker}`, { method: 'POST' });
+        state.answers = res.answers || [];
+        renderAnswers(state.answers);
+        setStatus(`Answered ${res.count || 0} email question(s).`);
+      } catch (err) {
+        setStatus(`Answer-all error: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    const adhocInput = document.getElementById('adhoc-question-input');
+    adhocInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        document.getElementById('ask-form').requestSubmit();
+      }
+    });
+
+    document.getElementById('ask-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!state.threadId) {
+        setStatus('Select or ingest a thread first.');
+        return;
+      }
+      const qText = adhocInput.value.trim();
+      if (!qText) return;
+      const btn = document.getElementById('ask-submit-btn');
+      btn.disabled = true;
+      setStatus('Running hybrid RRF retrieval + AST Decimal verification...');
+      try {
+        const item = await fetchJson('/api/ask', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            thread_id: state.threadId,
+            question_text: qText,
+            use_reranker: document.getElementById('use-reranker-checkbox').checked,
+          }),
+        });
+        state.answers = [item, ...state.answers];
+        renderAnswers(state.answers);
+        adhocInput.value = '';
+        setStatus(`Question verified with status: ${item.answer.status}.`);
+      } catch (err) {
+        setStatus(`Ask error: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    loadThreads().catch((err) => setStatus(`Initialization note: ${err.message}`));
+  </script>
+</body>
+</html>
