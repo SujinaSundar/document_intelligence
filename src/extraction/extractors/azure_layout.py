@@ -13,6 +13,7 @@ from src.extraction.extractors.base import (
     ExtractedTable,
     ExtractedUnit,
     PageExtractionResult,
+    compute_config_fingerprint,
     detect_table_unit,
     table_to_markdown,
 )
@@ -60,6 +61,16 @@ class AzureLayoutExtractor:
             not self.settings.local_only
             and self.settings.azure_doc_intel_endpoint.strip()
             and self.settings.azure_doc_intel_key.strip()
+        )
+
+    def cache_fingerprint(self) -> str:
+        """Return deterministic configuration fingerprint for Azure Layout caching (no secrets)."""
+        return compute_config_fingerprint(
+            {
+                "extractor": EXTRACTOR_NAME,
+                "extractor_version": EXTRACTOR_VERSION,
+                "api_version": "2024-11-30",
+            }
         )
 
     def extract_page_png(

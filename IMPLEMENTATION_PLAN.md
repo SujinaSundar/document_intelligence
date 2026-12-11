@@ -125,7 +125,7 @@ email_to_answer/
   - **Stage 1 (Profile):** Read `page_manifest` signals.
   - **Stage 2 (Primary Route):** Upright clean native pages (`native_text_chars >= 50`, low grid/image ratio) → `pymupdf_ext.py`; scanned, vector-outlined, rotated, or tabular pages → parallel 300-DPI PNG render + auto-deskew → `azure_layout.py` (or `docling_ext.py` on quota/outage/`LOCAL_ONLY=true`). Mixed native+image pages also OCR embedded image regions.
   - **Stage 3 (Completeness & Escalation):** `completeness.py` checks (a) uncovered non-white ink area vs. extracted text/table bounding boxes, (b) `< 10 chars` with `> 1.5%` ink, (c) table column-count/empty-cell anomalies, and (d) `conf < 0.85` or `figure/chart` regions → automatically escalates to `vision_llm.py` (Gemini or Ollama `qwen2.5vl:7b`) with strict Pydantic schema, `finish_reason != "length"`, and `max_retries=1`.
-  - **Caching & Telemetry:** Cache per-page extraction by `SHA-256(page_png_bytes) + extractor_version`; log every call/token/latency/cost to `ai_call_logs`.
+  - **Caching & Telemetry:** Cache per-page extraction using extractor-specific keys (`PDF SHA-256 + page_num + config` for PyMuPDF; `SHA-256(page_png_bytes) + config/model/prompt/schema` for Azure Layout, Docling, and Vision LLM), keeping completeness thresholds outside the cache; log every call/token/latency/cost to `ai_call_logs`.
 - **Done Criteria:** `pytest tests/test_step2_extraction.py` passes on synthetic mixed/rotated/table/chart/partial-OCR PDFs; zero silent drops; `page_manifest` records explicit status per page.
 
 ### Step 3 — Token-Safe Chunking, Storage & Hybrid Indexing (Day 2 AM)

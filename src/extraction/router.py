@@ -165,20 +165,36 @@ def _bbox_overlap_ratio(inner: BBox, outer: BBox, img_w: int, img_h: int) -> flo
 
 
 class ExtractionCache:
-    """Disk cache keyed by SHA-256(page_png_bytes) + extractor_version."""
+    """Disk cache keyed by extractor-specific input hash + extractor config fingerprint."""
 
     def __init__(self, cache_dir: Path) -> None:
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
-    def key_for(png_bytes: bytes, extractor_version: str) -> str:
-        png_hash = hashlib.sha256(png_bytes).hexdigest()
-        safe_ver = re.sub(r"[^A-Za-z0-9._-]+", "_", extractor_version)
-        return f"{png_hash}_{safe_ver}"
+    def pdf_page_input_hash(pdf_sha256: str, physical_page_num: int) -> str:
+        """Input hash for vector PDF extractors (PyMuPDF): PDF SHA-256 + page number."""
+        return hashlib.sha256(f"{pdf_sha256}:page:{physical_page_num}".encode("utf-8")).hexdigest()
 
-    def get(self, png_bytes: bytes, extractor_version: str, physical_page_num: int) -> PageExtractionResult | None:
-        path = self.cache_dir / f"{self.key_for(png_bytes, extractor_version)}.json"
+    @staticmethod
+    def png_input_hash(png_bytes: bytes) -> str:
+        """Input hash for visual extractors (Azure Layout, Docling, Vision LLM): rendered PNG SHA-256."""
+        return hashlib.sha256(png_bytes).hexdigest()
+
+    @staticmethod
+    def key_for(input_hash: str, extractor_name: str, config_fingerprint: str) -> str:
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", extractor_name)
+        safe_cfg = re.sub(r"[^A-Za-z0-9._-]+", "_", config_fingerprint)[:16]
+        return f"{safe_name}_{input_hash}_{safe_cfg}"
+
+    def get(
+        self,
+        input_hash: str,
+        extractor_name: str,
+        config_fingerprint: str,
+        physical_page_num: int,
+    ) -> PageExtractionResult | None:
+        path = self.cache_dir / f"{self.key_for(input_hash, extractor_name, config_fingerprint)}.json"
         if not path.exists():
             return None
         try:
@@ -187,8 +203,14 @@ class ExtractionCache:
         except Exception:
             return None
 
-    def put(self, png_bytes: bytes, result: PageExtractionResult) -> None:
-        path = self.cache_dir / f"{self.key_for(png_bytes, result.extractor_version)}.json"
+    def put(
+        self,
+        input_hash: str,
+        extractor_name: str,
+        config_fingerprint: str,
+        result: PageExtractionResult,
+    ) -> None:
+        path = self.cache_dir / f"{self.key_for(input_hash, extractor_name, config_fingerprint)}.json"
         path.write_text(result.model_dump_json(), encoding="utf-8")
 
 
@@ -254,6 +276,8 @@ class ExtractionRouter:
                 for pnum, png_b, w, h, skew in pool.map(_render_single_page_worker, render_jobs):
                     rendered[pnum] = (png_b, w, h, skew)
 
+        pdf_sha256 = hashlib.sha256(pdf_bytes).hexdigest()
+
         doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
         routed_pages: list[RoutedPageResult] = []
         try:
@@ -265,6 +289,7 @@ class ExtractionRouter:
                 routed = self._process_single_page(
                     page_obj=page_obj,
                     profile=profile,
+                    pdf_sha256=pdf_sha256,
                     png_bytes=png_bytes,
                     img_w=img_w,
                     img_h=img_h,
@@ -322,24 +347,28 @@ class ExtractionRouter:
         *,
         page_obj: pymupdf.Page,
         profile: PageProfile,
+        pdf_sha256: str,
         png_bytes: bytes,
         img_w: int,
         img_h: int,
         source_id: UUID | None,
     ) -> RoutedPageResult:
         pnum = profile.physical_page_num
+        png_hash = self.cache.png_input_hash(png_bytes)
 
         # Stage 2: Primary route
         primary_result = self._run_stage2_primary(
             page_obj=page_obj,
             profile=profile,
+            pdf_sha256=pdf_sha256,
             png_bytes=png_bytes,
+            png_hash=png_hash,
             img_w=img_w,
             img_h=img_h,
             source_id=source_id,
         )
 
-        # Stage 3: Completeness evaluation
+        # Stage 3: Completeness evaluation (always runs freshly, outside cache)
         report = evaluate_page_completeness(primary_result, png_bytes, self.settings)
         if not report.needs_escalation:
             return RoutedPageResult(
@@ -351,9 +380,9 @@ class ExtractionRouter:
                 extraction=primary_result,
             )
 
-        # Escalate to Vision LLM (with cache check)
-        vlm_version = f"{self.vision_ext.__class__.__name__}:{self.settings.gemini_model if not self.settings.local_only and self.settings.gemini_api_key else self.settings.ollama_vision_model}"
-        cached_vlm = self.cache.get(png_bytes, vlm_version, pnum)
+        # Escalate to Vision LLM (cache keyed by rendered PNG SHA-256 + model/prompt/schema fingerprint)
+        vlm_fp = self.vision_ext.cache_fingerprint()
+        cached_vlm = self.cache.get(png_hash, "vision_llm", vlm_fp, pnum)
         vlm_result: PageExtractionResult | None = cached_vlm
         vlm_error: str | None = None
 
@@ -366,7 +395,7 @@ class ExtractionRouter:
                     img_height=img_h,
                     source_id=source_id,
                 )
-                self.cache.put(png_bytes, vlm_result.model_copy(update={"extractor_version": vlm_version}))
+                self.cache.put(png_hash, "vision_llm", vlm_fp, vlm_result)
             except VisionLLMUnavailableError as exc:
                 vlm_error = str(exc)
 
@@ -401,7 +430,9 @@ class ExtractionRouter:
         *,
         page_obj: pymupdf.Page,
         profile: PageProfile,
+        pdf_sha256: str,
         png_bytes: bytes,
+        png_hash: str,
         img_w: int,
         img_h: int,
         source_id: UUID | None,
@@ -415,18 +446,20 @@ class ExtractionRouter:
         )
 
         if is_clean_upright_digital:
-            cached = self.cache.get(png_bytes, self.pymupdf_ext_version(), pnum)
-            if cached is not None:
-                return cached
-            res = self.pymupdf_ext.extract_page(page_obj, physical_page_num=pnum, source_id=source_id)
-            self.cache.put(png_bytes, res)
-            return res
+            return self._extract_pymupdf_cached(
+                page_obj=page_obj,
+                pdf_sha256=pdf_sha256,
+                physical_page_num=pnum,
+                source_id=source_id,
+            )
 
         if profile.page_type == "hybrid" or profile.mixed_native_image:
             return self._extract_hybrid_page(
                 page_obj=page_obj,
+                pdf_sha256=pdf_sha256,
                 physical_page_num=pnum,
                 png_bytes=png_bytes,
+                png_hash=png_hash,
                 img_w=img_w,
                 img_h=img_h,
                 source_id=source_id,
@@ -436,29 +469,43 @@ class ExtractionRouter:
         return self._extract_layout_with_fallback(
             physical_page_num=pnum,
             png_bytes=png_bytes,
+            png_hash=png_hash,
             img_w=img_w,
             img_h=img_h,
             source_id=source_id,
         )
 
-    def pymupdf_ext_version(self) -> str:
-        from src.extraction.extractors.pymupdf_ext import EXTRACTOR_VERSION
-
-        return EXTRACTOR_VERSION
+    def _extract_pymupdf_cached(
+        self,
+        *,
+        page_obj: pymupdf.Page,
+        pdf_sha256: str,
+        physical_page_num: int,
+        source_id: UUID | None,
+    ) -> PageExtractionResult:
+        """Cache PyMuPDF by PDF SHA-256 + page_num + config fingerprint (independent of render DPI)."""
+        input_hash = self.cache.pdf_page_input_hash(pdf_sha256, physical_page_num)
+        fp = self.pymupdf_ext.cache_fingerprint()
+        cached = self.cache.get(input_hash, "pymupdf", fp, physical_page_num)
+        if cached is not None:
+            return cached
+        res = self.pymupdf_ext.extract_page(page_obj, physical_page_num=physical_page_num, source_id=source_id)
+        self.cache.put(input_hash, "pymupdf", fp, res)
+        return res
 
     def _extract_layout_with_fallback(
         self,
         *,
         physical_page_num: int,
         png_bytes: bytes,
+        png_hash: str,
         img_w: int,
         img_h: int,
         source_id: UUID | None,
     ) -> PageExtractionResult:
         if self.azure_ext.is_configured():
-            from src.extraction.extractors.azure_layout import EXTRACTOR_VERSION as AZ_VER
-
-            cached_az = self.cache.get(png_bytes, AZ_VER, physical_page_num)
+            az_fp = self.azure_ext.cache_fingerprint()
+            cached_az = self.cache.get(png_hash, "azure_layout", az_fp, physical_page_num)
             if cached_az is not None:
                 return cached_az
             try:
@@ -469,14 +516,13 @@ class ExtractionRouter:
                     img_height=img_h,
                     source_id=source_id,
                 )
-                self.cache.put(png_bytes, res)
+                self.cache.put(png_hash, "azure_layout", az_fp, res)
                 return res
             except AzureQuotaOrOutageError:
                 pass
 
-        from src.extraction.extractors.docling_ext import EXTRACTOR_VERSION as DOC_VER
-
-        cached_doc = self.cache.get(png_bytes, DOC_VER, physical_page_num)
+        doc_fp = self.docling_ext.cache_fingerprint()
+        cached_doc = self.cache.get(png_hash, "docling", doc_fp, physical_page_num)
         if cached_doc is not None:
             return cached_doc
         res = self.docling_ext.extract_page_png(
@@ -484,28 +530,32 @@ class ExtractionRouter:
             physical_page_num=physical_page_num,
             source_id=source_id,
         )
-        self.cache.put(png_bytes, res)
+        self.cache.put(png_hash, "docling", doc_fp, res)
         return res
 
     def _extract_hybrid_page(
         self,
         *,
         page_obj: pymupdf.Page,
+        pdf_sha256: str,
         physical_page_num: int,
         png_bytes: bytes,
+        png_hash: str,
         img_w: int,
         img_h: int,
         source_id: UUID | None,
     ) -> PageExtractionResult:
         """Extract native PyMuPDF content AND OCR embedded image regions for hybrid pages."""
-        native_res = self.pymupdf_ext.extract_page(
-            page_obj,
+        native_res = self._extract_pymupdf_cached(
+            page_obj=page_obj,
+            pdf_sha256=pdf_sha256,
             physical_page_num=physical_page_num,
             source_id=source_id,
         )
         ocr_res = self._extract_layout_with_fallback(
             physical_page_num=physical_page_num,
             png_bytes=png_bytes,
+            png_hash=png_hash,
             img_w=img_w,
             img_h=img_h,
             source_id=source_id,

@@ -12,6 +12,7 @@ from src.extraction.extractors.base import (
     ExtractedTable,
     ExtractedUnit,
     PageExtractionResult,
+    compute_config_fingerprint,
     detect_table_unit,
     table_to_markdown,
 )
@@ -32,6 +33,16 @@ class PyMuPDFExtractor:
 
     def __init__(self, telemetry: TelemetryLogger | None = None) -> None:
         self.telemetry = telemetry
+
+    def cache_fingerprint(self) -> str:
+        """Return deterministic configuration/library fingerprint for PyMuPDF caching."""
+        return compute_config_fingerprint(
+            {
+                "extractor": EXTRACTOR_NAME,
+                "extractor_version": EXTRACTOR_VERSION,
+                "pymupdf_version": pymupdf.__version__,
+            }
+        )
 
     def extract_page(
         self,

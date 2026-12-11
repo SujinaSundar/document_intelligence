@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 from typing import Any, Literal
 
@@ -15,6 +16,7 @@ from src.extraction.extractors.base import (
     ExtractedTable,
     ExtractedUnit,
     PageExtractionResult,
+    compute_config_fingerprint,
     detect_table_unit,
     table_to_markdown,
 )
@@ -89,10 +91,38 @@ class VisionLLMExtractor:
         settings: Settings | None = None,
         telemetry: TelemetryLogger | None = None,
         http_client: httpx.Client | None = None,
+        *,
+        prompt: str | None = None,
+        schema_cls: type[VisionPageSchema] = VisionPageSchema,
     ) -> None:
         self.settings = settings or get_settings()
         self.telemetry = telemetry
         self._http_client = http_client
+        self.prompt = prompt or _VISION_PROMPT
+        self.schema_cls = schema_cls
+
+    def _active_provider_and_model(self) -> tuple[bool, str, str]:
+        use_gemini = bool(not self.settings.local_only and self.settings.gemini_api_key.strip())
+        provider = "gemini" if use_gemini else "ollama"
+        model = self.settings.gemini_model if use_gemini else self.settings.ollama_vision_model
+        return use_gemini, provider, model
+
+    def cache_fingerprint(self) -> str:
+        """Return deterministic fingerprint including model, prompt hash, and Pydantic schema hash."""
+        _, provider, model = self._active_provider_and_model()
+        prompt_hash = hashlib.sha256(self.prompt.encode("utf-8")).hexdigest()
+        schema_json = json.dumps(self.schema_cls.model_json_schema(), sort_keys=True, separators=(",", ":"))
+        schema_hash = hashlib.sha256(schema_json.encode("utf-8")).hexdigest()
+        return compute_config_fingerprint(
+            {
+                "extractor": EXTRACTOR_NAME,
+                "provider": provider,
+                "model": model,
+                "prompt_hash": prompt_hash,
+                "schema_hash": schema_hash,
+                "vision_max_retries": self.settings.vision_max_retries,
+            }
+        )
 
     def extract_page_png(
         self,
@@ -104,9 +134,7 @@ class VisionLLMExtractor:
         source_id: Any = None,
     ) -> PageExtractionResult:
         """Extract structured page content via Gemini (primary) or Ollama (LOCAL_ONLY/fallback)."""
-        use_gemini = bool(not self.settings.local_only and self.settings.gemini_api_key.strip())
-        provider = "gemini" if use_gemini else "ollama"
-        model = self.settings.gemini_model if use_gemini else self.settings.ollama_vision_model
+        use_gemini, provider, model = self._active_provider_and_model()
 
         max_attempts = 1 + self.settings.vision_max_retries  # max_retries=1 -> at most 2 attempts
         last_error: Exception | None = None
@@ -148,7 +176,7 @@ class VisionLLMExtractor:
                         f"Vision LLM truncated output (finish_reason={finish_reason})"
                     )
 
-                parsed = VisionPageSchema.model_validate(raw_json)
+                parsed = self.schema_cls.model_validate(raw_json)
                 return self._to_page_result(
                     parsed,
                     physical_page_num=physical_page_num,
@@ -177,7 +205,7 @@ class VisionLLMExtractor:
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             f"?key={self.settings.gemini_api_key}"
         )
-        prompt = _VISION_PROMPT + (" Keep prose concise so JSON is never truncated." if compact_hint else "")
+        prompt = self.prompt + (" Keep prose concise so JSON is never truncated." if compact_hint else "")
         body = {
             "contents": [
                 {
@@ -229,11 +257,11 @@ class VisionLLMExtractor:
         compact_hint: bool,
     ) -> tuple[dict[str, Any], int, int, str]:
         url = f"{self.settings.ollama_base_url.rstrip('/')}/api/chat"
-        prompt = _VISION_PROMPT + (" Be concise to fit within output budget." if compact_hint else "")
+        prompt = self.prompt + (" Be concise to fit within output budget." if compact_hint else "")
         body = {
             "model": model,
             "stream": False,
-            "format": VisionPageSchema.model_json_schema(),
+            "format": self.schema_cls.model_json_schema(),
             "options": {"temperature": 0.0},
             "messages": [
                 {

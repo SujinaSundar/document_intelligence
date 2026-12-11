@@ -17,7 +17,8 @@ from src.db.repository import create_source_record, save_email_messages
 from src.extraction.completeness import evaluate_page_completeness
 from src.extraction.extractors.azure_layout import AzureLayoutExtractor
 from src.extraction.extractors.base import BBox, ExtractedTable, ExtractedUnit, PageExtractionResult
-from src.extraction.extractors.vision_llm import VisionLLMExtractor
+from src.extraction.extractors.docling_ext import DoclingLocalExtractor
+from src.extraction.extractors.vision_llm import VisionLLMExtractor, VisionPageSchema
 from src.extraction.page_profiler import PageProfiler
 from src.extraction.router import ExtractionRouter
 from src.intake.email_parser import ExtractedAttachment, ParsedEmailMessage, ParsedEmailThread
@@ -391,3 +392,158 @@ def test_step2_postgres_persistence_and_no_silent_drop(tmp_path: Path) -> None:
         assert unit_count > 0
         assert table_count >= 1
         assert log_count > 0
+
+
+def test_extractor_specific_cache_keys_and_completeness_recheck(tmp_path: Path) -> None:
+    """Verify PyMuPDF DPI invariance, VLM prompt/schema/model invalidation, and fresh completeness checks."""
+    # Build a 2-page PDF: Page 1 digital, Page 2 chart requiring VLM
+    doc = pymupdf.open()
+    p1 = doc.new_page(width=612, height=792)
+    p1.insert_textbox(
+        pymupdf.Rect(50, 50, 560, 200),
+        "Digital contract page with sufficient text characters for clean PyMuPDF extraction.",
+        fontsize=12,
+    )
+    p2 = doc.new_page(width=612, height=792)
+    chart_img = Image.new("RGB", (600, 750), "white")
+    cdraw = ImageDraw.Draw(chart_img)
+    cdraw.rectangle([100, 200, 220, 620], fill="black")
+    cdraw.rectangle([300, 140, 420, 620], fill="black")
+    buf = io.BytesIO()
+    chart_img.save(buf, format="PNG")
+    p2.insert_image(pymupdf.Rect(30, 30, 582, 762), stream=buf.getvalue())
+    pdf_bytes = doc.tobytes()
+
+    vlm_calls = {"count": 0}
+
+    def _vlm_handler(request: httpx.Request) -> httpx.Response:
+        vlm_calls["count"] += 1
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "units": [
+                                                {
+                                                    "unit_type": "chart",
+                                                    "content_text": "Bar A=100, Bar B=140",
+                                                    "bbox_norm": [40, 40, 960, 960],
+                                                }
+                                            ],
+                                            "tables": [],
+                                            "confidence": 0.90,
+                                        }
+                                    )
+                                }
+                            ]
+                        },
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 300, "candidatesTokenCount": 60},
+            },
+        )
+
+    vlm_client = httpx.Client(transport=httpx.MockTransport(_vlm_handler))
+
+    def _make_settings(*, dpi: int, conf_thresh: float = 0.85, model: str = "gemini-2.5-flash", use_docling: bool = False) -> Settings:
+        return Settings(
+            local_only=False,
+            gemini_api_key="fake-key",
+            gemini_model=model,
+            render_dpi=dpi,
+            confidence_escalation_threshold=conf_thresh,
+            use_docling_pipeline=use_docling,
+            data_dir=tmp_path,
+            raw_attachments_dir=tmp_path / "raw",
+            quarantine_dir=tmp_path / "quarantine",
+            extraction_cache_dir=tmp_path / "cache",
+        )
+
+    # 1. Initial run at 200 DPI
+    s_200 = _make_settings(dpi=200)
+    r_200 = ExtractionRouter(
+        settings=s_200,
+        vision_extractor=VisionLLMExtractor(settings=s_200, http_client=vlm_client),
+    )
+    res1 = r_200.extract_pdf_bytes(pdf_bytes)
+    assert res1.pages[0].extraction.from_cache is False
+    assert vlm_calls["count"] == 1
+
+    # 2. Re-run at 300 DPI: PyMuPDF page STILL hits cache (PDF SHA-256 + page_num + config)!
+    #    Meanwhile Vision LLM gets a new 300-DPI PNG hash, triggering 1 fresh VLM call.
+    s_300 = _make_settings(dpi=300)
+    r_300 = ExtractionRouter(
+        settings=s_300,
+        vision_extractor=VisionLLMExtractor(settings=s_300, http_client=vlm_client),
+    )
+    res2 = r_300.extract_pdf_bytes(pdf_bytes)
+    assert res2.pages[0].extraction.from_cache is True
+    assert vlm_calls["count"] == 2
+
+    # 3. Same 300 DPI + same prompt/schema/model -> VLM hits cache (no new VLM call)
+    res3 = r_300.extract_pdf_bytes(pdf_bytes)
+    assert res3.pages[1].extraction.from_cache is True
+    assert vlm_calls["count"] == 2
+
+    # 4. Change Vision prompt -> VLM cache misses
+    r_prompt = ExtractionRouter(
+        settings=s_300,
+        vision_extractor=VisionLLMExtractor(
+            settings=s_300,
+            http_client=vlm_client,
+            prompt="Custom extraction prompt v2",
+        ),
+    )
+    res4 = r_prompt.extract_pdf_bytes(pdf_bytes)
+    assert res4.pages[1].extraction.from_cache is False
+    assert vlm_calls["count"] == 3
+
+    # 5. Change Vision Pydantic schema -> VLM cache misses
+    class ExtendedVisionSchema(VisionPageSchema):
+        extra_note: str | None = None
+
+    r_schema = ExtractionRouter(
+        settings=s_300,
+        vision_extractor=VisionLLMExtractor(
+            settings=s_300,
+            http_client=vlm_client,
+            schema_cls=ExtendedVisionSchema,
+        ),
+    )
+    res5 = r_schema.extract_pdf_bytes(pdf_bytes)
+    assert res5.pages[1].extraction.from_cache is False
+    assert vlm_calls["count"] == 4
+
+    # 6. Change Vision model name -> VLM cache misses
+    s_model2 = _make_settings(dpi=300, model="gemini-2.5-pro")
+    r_model2 = ExtractionRouter(
+        settings=s_model2,
+        vision_extractor=VisionLLMExtractor(settings=s_model2, http_client=vlm_client),
+    )
+    res6 = r_model2.extract_pdf_bytes(pdf_bytes)
+    assert res6.pages[1].extraction.from_cache is False
+    assert vlm_calls["count"] == 5
+
+    # 7. Docling config change changes its fingerprint
+    assert DoclingLocalExtractor(_make_settings(dpi=300, use_docling=False)).cache_fingerprint() != (
+        DoclingLocalExtractor(_make_settings(dpi=300, use_docling=True)).cache_fingerprint()
+    )
+
+    # 8. Completeness thresholds stay OUTSIDE the cache: tightening threshold to 0.95
+    #    re-evaluates the cached 0.90-confidence Vision result to partially_completed without re-calling VLM!
+    s_strict = _make_settings(dpi=300, conf_thresh=0.95)
+    r_strict = ExtractionRouter(
+        settings=s_strict,
+        vision_extractor=VisionLLMExtractor(settings=s_strict, http_client=vlm_client),
+    )
+    res_strict = r_strict.extract_pdf_bytes(pdf_bytes)
+    assert vlm_calls["count"] == 5
+    assert res_strict.pages[1].extraction.from_cache is True
+    assert res_strict.pages[1].status == "partially_completed"
+    assert "low_confidence" in res_strict.pages[1].completeness.reasons

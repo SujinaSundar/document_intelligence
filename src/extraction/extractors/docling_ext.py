@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import re
 from functools import lru_cache
 from typing import Any
@@ -16,6 +17,7 @@ from src.extraction.extractors.base import (
     ExtractedTable,
     ExtractedUnit,
     PageExtractionResult,
+    compute_config_fingerprint,
     detect_table_unit,
     table_to_markdown,
 )
@@ -55,6 +57,23 @@ class DoclingLocalExtractor:
     ) -> None:
         self.settings = settings or get_settings()
         self.telemetry = telemetry
+
+    def cache_fingerprint(self) -> str:
+        """Return deterministic configuration/library fingerprint for Docling/RapidOCR caching."""
+        try:
+            rapidocr_ver = importlib.metadata.version("rapidocr-onnxruntime")
+        except importlib.metadata.PackageNotFoundError:
+            rapidocr_ver = "unknown"
+        return compute_config_fingerprint(
+            {
+                "extractor": EXTRACTOR_NAME,
+                "extractor_version": EXTRACTOR_VERSION,
+                "use_docling_pipeline": self.settings.use_docling_pipeline,
+                "cv2_version": cv2.__version__,
+                "numpy_version": np.__version__,
+                "rapidocr_version": rapidocr_ver,
+            }
+        )
 
     def extract_page_png(
         self,

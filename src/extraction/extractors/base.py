@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -119,3 +121,9 @@ def table_to_markdown(headers: list[str], rows: list[list[str]]) -> str:
         ]
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
+
+
+def compute_config_fingerprint(config: dict[str, Any]) -> str:
+    """Return a deterministic SHA-256 hex digest for an extractor configuration dictionary."""
+    canonical = json.dumps(config, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
