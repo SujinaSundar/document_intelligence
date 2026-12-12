@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from functools import lru_cache
 from typing import Any
@@ -22,6 +23,18 @@ _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _PHONE_RE = re.compile(r"(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}")
 _MONEY_NUM_RE = re.compile(r"\$?\d[\d,]*(?:\.\d+)?%?")
 _WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,}")
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_EMAIL_INTENT_RE = re.compile(
+    r"\b(?:email|emails|e-mail|thread|sender|recipient|subject|cc|bcc|"
+    r"sent\s+(?:by|at|on|date|time)|deadline|due\s+date|approval|approved\s+by|"
+    r"instruction|instructions|directive|directives|override|supersed\w*|"
+    r"who\s+(?:sent|wrote|approved|requested|emailed))\b",
+    re.IGNORECASE,
+)
+
+_MAX_RERANK_CANDIDATES = 10
+_MAX_TABLE_CONTEXT_CHARS = 2400
+_MAX_TOTAL_TABLES_CHARS = 6000
 
 _STOPWORDS = {
     "what", "which", "where", "when", "who", "whom", "whose", "why", "how",
@@ -142,14 +155,137 @@ def _build_or_tsquery(query: str) -> str:
     return " | ".join(safe)
 
 
-def _extract_excluded_filters(
+def _extract_trgm_terms(query: str) -> list[str]:
+    """Extract normalized tokens and adjacent joined pairs for concatenated-OCR trigram matching."""
+    raw_words = [
+        w.lower()
+        for w in _WORD_RE.findall(query)
+        if w.lower() not in _STOPWORDS and len(w) >= 3
+    ]
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _add(term: str) -> None:
+        if len(term) >= 3 and term not in seen:
+            seen.add(term)
+            terms.append(term)
+
+    for w in raw_words:
+        _add(w)
+        _add(re.sub(r"[-_:.\s]+", "", w))
+
+    for idx in range(len(raw_words) - 1):
+        _add(re.sub(r"[-_:.\s]+", "", raw_words[idx] + raw_words[idx + 1]))
+
+    return terms[:12]
+
+
+def _configure_hnsw_search(conn: psycopg.Connection) -> None:
+    """Safely raise HNSW search bounds when running inside a transaction."""
+    if conn.autocommit:
+        return
+    for stmt in (
+        "SET LOCAL hnsw.ef_search = 200",
+        "SET LOCAL hnsw.iterative_scan = relaxed_order",
+    ):
+        try:
+            conn.execute("SAVEPOINT sp_hnsw_cfg")
+            conn.execute(stmt)
+            conn.execute("RELEASE SAVEPOINT sp_hnsw_cfg")
+        except psycopg.Error:
+            conn.execute("ROLLBACK TO SAVEPOINT sp_hnsw_cfg")
+            conn.execute("RELEASE SAVEPOINT sp_hnsw_cfg")
+
+
+def _query_asks_email_context(query: str) -> bool:
+    """Return True only when the query explicitly targets email metadata, deadlines, approvals, or instructions."""
+    return bool(_EMAIL_INTENT_RE.search(query))
+
+
+def _ngrams(tokens: list[str], n: int) -> set[tuple[str, ...]]:
+    if len(tokens) < n or n <= 0:
+        return set()
+    return {tuple(tokens[i : i + n]) for i in range(len(tokens) - n + 1)}
+
+
+def _email_question_echo_overlap(query: str, email_text: str) -> float:
+    """Measure n-gram overlap between query and an email chunk (especially echoed '?' sentences)."""
+    q_tokens = _TOKEN_RE.findall(query.lower())
+    if not q_tokens:
+        return 0.0
+
+    # Strip header tag "[Email #N | UTC: ...]" and prioritize interrogative lines
+    body_lines = [ln.strip() for ln in email_text.splitlines() if ln.strip() and not ln.strip().startswith("[Email #")]
+    body = " ".join(body_lines)
+    if not body:
+        return 0.0
+
+    sents = [s.strip() for s in re.split(r"(?<=[.?!])\s+", body) if s.strip()]
+    q_sents = " ".join(s for s in sents if s.endswith("?"))
+
+    def _calc_overlap(target_text: str) -> float:
+        t_tokens = _TOKEN_RE.findall(target_text.lower())
+        if not t_tokens:
+            return 0.0
+        if len(q_tokens) >= 3:
+            q_bi = _ngrams(q_tokens, 2)
+            t_bi = _ngrams(t_tokens, 2)
+            bi_score = len(q_bi & t_bi) / max(1, len(q_bi))
+            q_tri = _ngrams(q_tokens, 3)
+            t_tri = _ngrams(t_tokens, 3)
+            tri_score = len(q_tri & t_tri) / max(1, len(q_tri))
+            return max(bi_score, tri_score)
+        q_uni = set(q_tokens)
+        t_uni = set(t_tokens)
+        return len(q_uni & t_uni) / max(1, len(q_uni))
+
+    full_overlap = _calc_overlap(body)
+    q_only_overlap = _calc_overlap(q_sents) if q_sents else 0.0
+    # Boost overlap signal if the match comes primarily from echoed question sentences
+    return max(full_overlap, q_only_overlap)
+
+
+def _cap_parent_table_context(
+    tbl: ParentTableContext,
+    *,
+    max_chars: int = _MAX_TABLE_CONTEXT_CHARS,
+) -> ParentTableContext:
+    """Bound expanded parent-table markdown/rows so synthesis context stays compact."""
+    md = tbl.markdown_text or ""
+    if len(md) <= max_chars:
+        return tbl
+
+    lines = md.splitlines()
+    kept_lines: list[str] = []
+    running = 0
+    note = "\n... [table truncated to fit context budget]"
+    budget = max(200, max_chars - len(note))
+    for ln in lines:
+        add_len = len(ln) + (1 if kept_lines else 0)
+        if running + add_len > budget:
+            break
+        kept_lines.append(ln)
+        running += add_len
+    trimmed_md = ("\n".join(kept_lines) if kept_lines else md[:budget]) + note
+    # Approximate proportional row cap on rows_json (markdown has 2 header/separator lines)
+    max_data_rows = max(1, len(kept_lines) - 2) if kept_lines else 5
+    return tbl.model_copy(
+        update={
+            "markdown_text": trimmed_md,
+            "rows_json": tbl.rows_json[:max_data_rows],
+        }
+    )
+
+
+def _extract_constraint_filters(
     constraints: list[ActiveConstraint] | None,
-) -> tuple[set[str], set[str]]:
-    """Return (excluded_attachment_filenames, excluded_phrases) from active constraints."""
+) -> tuple[set[str], set[str], set[str]]:
+    """Return (excluded_attachment_filenames, excluded_phrases, preferred_phrases) from active constraints."""
     excluded_pdfs: set[str] = set()
     excluded_phrases: set[str] = set()
+    preferred_phrases: set[str] = set()
     if not constraints:
-        return excluded_pdfs, excluded_phrases
+        return excluded_pdfs, excluded_phrases, preferred_phrases
 
     for c in constraints:
         for term in c.excluded_terms:
@@ -161,7 +297,18 @@ def _extract_excluded_filters(
                     excluded_pdfs.add(m)
             else:
                 excluded_phrases.add(t_low)
-    return excluded_pdfs, excluded_phrases
+        for term in c.preferred_terms:
+            t_low = term.strip().lower()
+            if t_low and ".pdf" not in t_low:
+                preferred_phrases.add(t_low)
+    return excluded_pdfs, excluded_phrases, preferred_phrases
+
+
+def _contains_phrase(text: str, phrase: str) -> bool:
+    """Match a constraint phrase cleanly using word/token boundaries."""
+    if not text or not phrase:
+        return False
+    return bool(re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", text, re.IGNORECASE))
 
 
 class HybridRetriever:
@@ -237,8 +384,12 @@ class HybridRetriever:
                     if sig_name not in sig_list:
                         sig_list.append(sig_name)
 
-            # 3. Filter out attachment PDFs / chunks explicitly excluded by active_constraints
-            excluded_pdfs, excluded_phrases = _extract_excluded_filters(active_constraints)
+            # 3. Hard-exclude explicitly superseded PDF attachments; soft-rank non-PDF phrase constraints
+            # so comparison tables (containing both excluded & preferred terms) and unrelated PDFs with
+            # incidental words (e.g., "Encryption Standard") are never dropped blindly.
+            excluded_pdfs, excluded_phrases, preferred_phrases = _extract_constraint_filters(
+                active_constraints
+            )
             filtered_cids: list[str] = []
             for cid, row in candidates.items():
                 att_name = str(row.get("attachment_filename") or "").lower()
@@ -247,17 +398,69 @@ class HybridRetriever:
                     att_name = str(meta.get("attachment_filename") or "").lower()
                 if att_name and att_name in excluded_pdfs:
                     continue
-                # Do not exclude email_message chunks that merely discuss the exclusion rule
-                if row.get("chunk_type") != "email_message" and excluded_phrases:
-                    low_text = str(row.get("content_text") or "").lower()
-                    if any(p in low_text for p in excluded_phrases):
-                        continue
                 filtered_cids.append(cid)
 
             filtered_cids.sort(key=lambda c: scores[c], reverse=True)
-            rerank_cids = filtered_cids[: max(top_k, pool_k)]
 
-            # 4. Local cross-encoder reranking (BAAI/bge-reranker-base)
+            # Check whether this thread/scope has indexed PDF attachment chunks
+            has_pdf_chunks = any(
+                candidates[c].get("chunk_type") != "email_message" for c in filtered_cids
+            )
+            if not has_pdf_chunks:
+                has_pdf_row = conn.execute(
+                    f"""
+                    SELECT 1 FROM chunks c
+                    WHERE {scope_clause} AND c.chunk_type <> 'email_message'
+                    LIMIT 1
+                    """,
+                    scope_params,
+                ).fetchone()
+                has_pdf_chunks = has_pdf_row is not None
+
+            is_email_intent = _query_asks_email_context(query)
+
+            # Down-weight email_message chunks echoing the question and score constraint affinity
+            email_echo_overlap: dict[str, float] = {}
+            constraint_delta: dict[str, float] = {}
+            adjusted_scores = dict(scores)
+            for cid in filtered_cids:
+                row = candidates[cid]
+                ctype = row.get("chunk_type")
+                text = str(row.get("content_text") or "")
+                if ctype == "email_message":
+                    if has_pdf_chunks and not is_email_intent:
+                        ov = _email_question_echo_overlap(query, text)
+                        email_echo_overlap[cid] = ov
+                        factor = max(0.10, 0.65 - 0.55 * ov) if ov >= 0.30 else 0.75
+                        adjusted_scores[cid] = scores[cid] * factor
+                elif preferred_phrases or excluded_phrases:
+                    has_pref = any(_contains_phrase(text, p) for p in preferred_phrases)
+                    has_excl = any(_contains_phrase(text, p) for p in excluded_phrases)
+                    if has_pref:
+                        adjusted_scores[cid] = scores[cid] * 1.35
+                        constraint_delta[cid] = 0.50
+                    elif has_excl:
+                        adjusted_scores[cid] = scores[cid] * 0.55
+                        constraint_delta[cid] = -0.35
+
+            ordered_cids = sorted(filtered_cids, key=lambda c: adjusted_scores[c], reverse=True)
+
+            # Reserve majority of rerank slots for PDF chunks when PDFs are present & query isn't email-specific,
+            # and strictly cap bge-reranker-base to top 10 candidates.
+            if has_pdf_chunks and not is_email_intent:
+                pdf_pool = [c for c in ordered_cids if candidates[c].get("chunk_type") != "email_message"]
+                min_pdf_rerank = min(len(pdf_pool), max(1, math.ceil(_MAX_RERANK_CANDIDATES * 0.8)))
+                rerank_cids = pdf_pool[:min_pdf_rerank]
+                remaining_needed = _MAX_RERANK_CANDIDATES - len(rerank_cids)
+                if remaining_needed > 0:
+                    already = set(rerank_cids)
+                    rest = [c for c in ordered_cids if c not in already]
+                    rerank_cids.extend(rest[:remaining_needed])
+                rerank_cids = rerank_cids[:_MAX_RERANK_CANDIDATES]
+            else:
+                rerank_cids = ordered_cids[:_MAX_RERANK_CANDIDATES]
+
+            # 4. Local cross-encoder reranking (BAAI/bge-reranker-base, capped to <= 10 candidates)
             rerank_scores: dict[str, float] = {}
             rerank_active = bool(use_reranker and self.use_reranker)
             if rerank_active and rerank_cids:
@@ -269,18 +472,42 @@ class HybridRetriever:
                     conn=conn,
                 )
 
-            def _final_rank_key(cid: str) -> float:
+            def _final_rank_key(cid: str) -> tuple[int, float]:
                 exact_bonus = 0.25 if "exact" in signals.get(cid, ()) else 0.0
+                c_delta = constraint_delta.get(cid, 0.0)
+                echo_penalty = 0.0
+                if has_pdf_chunks and not is_email_intent and candidates[cid].get("chunk_type") == "email_message":
+                    ov = email_echo_overlap.get(cid, 0.0)
+                    echo_penalty = 0.75 + (2.0 * ov)
                 if cid in rerank_scores:
-                    # Combine normalized rerank signal + RRF + exact match bonus
-                    return rerank_scores[cid] + (scores[cid] * 2.0) + exact_bonus
-                return scores[cid] + exact_bonus
+                    return (
+                        1,
+                        rerank_scores[cid] + (adjusted_scores[cid] * 2.0) + exact_bonus + c_delta - echo_penalty,
+                    )
+                return (0, adjusted_scores[cid] + exact_bonus + c_delta - echo_penalty)
 
-            rerank_cids.sort(key=_final_rank_key, reverse=True)
-            selected_cids = rerank_cids[:top_k]
+            # Sort candidate pool by final rank, then enforce >= 80% non-email slots when applicable
+            rank_pool = list(dict.fromkeys([*rerank_cids, *ordered_cids[: max(top_k, pool_k)]]))
+            rank_pool.sort(key=_final_rank_key, reverse=True)
 
-            # 5. Expand full parent tables and linked footnotes
-            table_map = self._fetch_parent_tables(
+            target_k = min(top_k, len(rank_pool))
+            if has_pdf_chunks and not is_email_intent and target_k > 0:
+                pdf_ranked = [c for c in rank_pool if candidates[c].get("chunk_type") != "email_message"]
+                min_pdf_slots = min(len(pdf_ranked), math.ceil(target_k * 0.8))
+                selected_set: list[str] = pdf_ranked[:min_pdf_slots]
+                chosen = set(selected_set)
+                for c in rank_pool:
+                    if len(selected_set) >= target_k:
+                        break
+                    if c not in chosen:
+                        selected_set.append(c)
+                        chosen.add(c)
+                selected_cids = selected_set[:target_k]
+            else:
+                selected_cids = rank_pool[:target_k]
+
+            # 5. Expand full parent tables (bounded to protect synthesis token budget) and linked footnotes
+            raw_table_map = self._fetch_parent_tables(
                 conn,
                 [
                     UUID(str(candidates[c]["parent_table_id"]))
@@ -288,6 +515,10 @@ class HybridRetriever:
                     if candidates[c].get("parent_table_id")
                 ],
             )
+            table_map = {
+                tid_key: _cap_parent_table_context(tbl, max_chars=_MAX_TABLE_CONTEXT_CHARS)
+                for tid_key, tbl in raw_table_map.items()
+            }
             footnote_map = self._fetch_footnotes_for_chunks(
                 conn,
                 [candidates[c] for c in selected_cids],
@@ -296,6 +527,7 @@ class HybridRetriever:
 
             result_chunks: list[RetrievedChunk] = []
             seen_tables: dict[str, ParentTableContext] = {}
+            seen_tables_chars = 0
             seen_footnotes: dict[str, FootnoteContext] = {}
 
             for cid in selected_cids:
@@ -307,7 +539,17 @@ class HybridRetriever:
                 ptid = str(row["parent_table_id"]) if row.get("parent_table_id") else None
                 parent_tbl = table_map.get(ptid) if ptid else None
                 if parent_tbl is not None:
-                    seen_tables[str(parent_tbl.table_id)] = parent_tbl
+                    tbl_id_str = str(parent_tbl.table_id)
+                    if tbl_id_str not in seen_tables and seen_tables_chars < _MAX_TOTAL_TABLES_CHARS:
+                        remaining_chars = _MAX_TOTAL_TABLES_CHARS - seen_tables_chars
+                        bounded_tbl = (
+                            _cap_parent_table_context(parent_tbl, max_chars=remaining_chars)
+                            if len(parent_tbl.markdown_text) > remaining_chars
+                            else parent_tbl
+                        )
+                        seen_tables[tbl_id_str] = bounded_tbl
+                        seen_tables_chars += len(bounded_tbl.markdown_text)
+                        parent_tbl = bounded_tbl
 
                 page_key = (
                     f"{row['source_id']}:{row['physical_page_num']}"
@@ -369,6 +611,31 @@ class HybridRetriever:
         limit: int,
     ) -> list[dict[str, Any]]:
         q_vec = _format_pgvector(self.embedder.embed_query(query))
+        _configure_hnsw_search(conn)
+        if scope_params:
+            # Materialize the thread/source slice first so global HNSW post-filter starvation
+            # cannot crowd out small threads when large unrelated threads dominate chunks.
+            return conn.execute(
+                f"""
+                WITH scoped_chunks AS MATERIALIZED (
+                    SELECT c.chunk_id, c.thread_id, c.source_id, c.physical_page_num,
+                           c.chunk_type, c.parent_table_id, c.content_text, c.metadata_json,
+                           s.attachment_filename, c.embedding
+                    FROM chunks c
+                    LEFT JOIN sources s ON s.source_id = c.source_id
+                    WHERE {scope_clause} AND c.embedding IS NOT NULL
+                )
+                SELECT chunk_id, thread_id, source_id, physical_page_num,
+                       chunk_type, parent_table_id, content_text, metadata_json,
+                       attachment_filename,
+                       (1.0 - (embedding <=> %s::vector)) AS score
+                FROM scoped_chunks
+                ORDER BY embedding <=> %s::vector
+                LIMIT %s
+                """,
+                (*scope_params, q_vec, q_vec, limit),
+            ).fetchall()
+
         return conn.execute(
             f"""
             SELECT c.chunk_id, c.thread_id, c.source_id, c.physical_page_num,
@@ -429,20 +696,67 @@ class HybridRetriever:
         *,
         limit: int,
     ) -> list[dict[str, Any]]:
+        terms = _extract_trgm_terms(query)
+        if not terms:
+            return conn.execute(
+                f"""
+                SELECT c.chunk_id, c.thread_id, c.source_id, c.physical_page_num,
+                       c.chunk_type, c.parent_table_id, c.content_text, c.metadata_json,
+                       s.attachment_filename,
+                       GREATEST(similarity(c.content_text, %s), word_similarity(%s, c.content_text)) AS score
+                FROM chunks c
+                LEFT JOIN sources s ON s.source_id = c.source_id
+                WHERE {scope_clause}
+                  AND GREATEST(similarity(c.content_text, %s), word_similarity(%s, c.content_text)) > 0.15
+                ORDER BY score DESC
+                LIMIT %s
+                """,
+                (query, query, *scope_params, query, query, limit),
+            ).fetchall()
+
         return conn.execute(
             f"""
-            SELECT c.chunk_id, c.thread_id, c.source_id, c.physical_page_num,
-                   c.chunk_type, c.parent_table_id, c.content_text, c.metadata_json,
-                   s.attachment_filename,
-                   GREATEST(similarity(c.content_text, %s), word_similarity(%s, c.content_text)) AS score
-            FROM chunks c
-            LEFT JOIN sources s ON s.source_id = c.source_id
-            WHERE {scope_clause}
-              AND GREATEST(similarity(c.content_text, %s), word_similarity(%s, c.content_text)) > 0.15
+            WITH scoped AS MATERIALIZED (
+                SELECT c.chunk_id, c.thread_id, c.source_id, c.physical_page_num,
+                       c.chunk_type, c.parent_table_id, c.content_text, c.metadata_json,
+                       s.attachment_filename,
+                       regexp_replace(c.content_text, '[-_:.\\s]+', '', 'g') AS norm_text,
+                       GREATEST(similarity(c.content_text, %s), word_similarity(%s, c.content_text)) AS full_score
+                FROM chunks c
+                LEFT JOIN sources s ON s.source_id = c.source_id
+                WHERE {scope_clause}
+            ),
+            scored AS (
+                SELECT sc.chunk_id, sc.thread_id, sc.source_id, sc.physical_page_num,
+                       sc.chunk_type, sc.parent_table_id, sc.content_text, sc.metadata_json,
+                       sc.attachment_filename,
+                       sc.full_score,
+                       COALESCE(
+                           MAX(GREATEST(word_similarity(t.term, sc.content_text), word_similarity(t.term, sc.norm_text))),
+                           0.0
+                       ) AS best_term_score,
+                       COUNT(*) FILTER (
+                           WHERE GREATEST(word_similarity(t.term, sc.content_text), word_similarity(t.term, sc.norm_text)) >= 0.45
+                       ) AS matched_terms
+                FROM scoped sc
+                CROSS JOIN UNNEST(%s::text[]) AS t(term)
+                GROUP BY sc.chunk_id, sc.thread_id, sc.source_id, sc.physical_page_num,
+                         sc.chunk_type, sc.parent_table_id, sc.content_text, sc.metadata_json,
+                         sc.attachment_filename, sc.full_score
+            )
+            SELECT chunk_id, thread_id, source_id, physical_page_num,
+                   chunk_type, parent_table_id, content_text, metadata_json,
+                   attachment_filename,
+                   GREATEST(
+                       full_score,
+                       best_term_score * (0.7 + 0.3 * LEAST(matched_terms::float / %s::float, 1.0))
+                   ) AS score
+            FROM scored
+            WHERE full_score > 0.15 OR best_term_score >= 0.45
             ORDER BY score DESC
             LIMIT %s
             """,
-            (query, query, *scope_params, query, query, limit),
+            (query, query, *scope_params, terms, len(terms), limit),
         ).fetchall()
 
     @staticmethod

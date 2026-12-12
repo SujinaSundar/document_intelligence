@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import datetime
 from decimal import Decimal
 from typing import Any, Callable, Literal
 from uuid import UUID, uuid4
@@ -14,6 +15,7 @@ import psycopg
 from pydantic import BaseModel, Field, ValidationError
 
 from src.config import Settings, get_settings
+from src.indexing.chunker import get_bge_tokenizer
 from src.llm_utils import post_gemini_generate_json
 from src.qa.calculator import (
     CalculationError,
@@ -102,6 +104,223 @@ def _text_contains_verbatim(haystack: str, needle: str) -> bool:
 def _is_negative_raw(raw_text: str) -> bool:
     s = raw_text.strip()
     return s.startswith("-") or (s.startswith("(") and s.endswith(")"))
+
+
+_MONTH_MAP = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+_MONTH_NAMES_RE = (
+    r"Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?"
+)
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+_DMY_NATURAL_RE = re.compile(
+    rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_NAMES_RE}),?\s+(\d{{4}})\b",
+    re.IGNORECASE,
+)
+_MDY_NATURAL_RE = re.compile(
+    rf"\b({_MONTH_NAMES_RE})\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{4}})\b",
+    re.IGNORECASE,
+)
+_SLASH_DATE_RE = re.compile(r"\b(\d{1,4})/(\d{1,2})/(\d{1,4})\b")
+_MY_ISO_RE = re.compile(r"\b(\d{4})-(\d{1,2})\b")
+_MY_NATURAL_RE = re.compile(rf"\b({_MONTH_NAMES_RE}),?\s+(\d{{4}})\b", re.IGNORECASE)
+
+_ENTITY_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_ENTITY_NOISE_TOKENS = {
+    "the", "of", "and", "for", "a", "an", "in", "on", "at",
+    "inc", "ltd", "llc", "corp", "co", "plc", "company", "limited",
+}
+
+
+def _safe_iso_date(year: int, month: int, day: int) -> str | None:
+    try:
+        return datetime(year, month, day).strftime("%Y-%m-%d")
+    except ValueError:
+        return None
+
+
+def _extract_normalized_dates(text: str) -> tuple[set[str], set[str]]:
+    """Return (iso_dates 'YYYY-MM-DD', year_months 'YYYY-MM') normalized from natural and ISO formats."""
+    iso_dates: set[str] = set()
+    year_months: set[str] = set()
+
+    for m in _ISO_DATE_RE.finditer(text):
+        iso = _safe_iso_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if iso:
+            iso_dates.add(iso)
+            year_months.add(iso[:7])
+
+    for m in _DMY_NATURAL_RE.finditer(text):
+        mon = _MONTH_MAP.get(m.group(2).lower())
+        if mon:
+            iso = _safe_iso_date(int(m.group(3)), mon, int(m.group(1)))
+            if iso:
+                iso_dates.add(iso)
+                year_months.add(iso[:7])
+
+    for m in _MDY_NATURAL_RE.finditer(text):
+        mon = _MONTH_MAP.get(m.group(1).lower())
+        if mon:
+            iso = _safe_iso_date(int(m.group(3)), mon, int(m.group(2)))
+            if iso:
+                iso_dates.add(iso)
+                year_months.add(iso[:7])
+
+    for m in _SLASH_DATE_RE.finditer(text):
+        a, b, c = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if len(m.group(1)) == 4:
+            iso = _safe_iso_date(a, b, c)
+            if iso:
+                iso_dates.add(iso)
+                year_months.add(iso[:7])
+        elif len(m.group(3)) == 4:
+            for iso in (_safe_iso_date(c, b, a), _safe_iso_date(c, a, b)):
+                if iso:
+                    iso_dates.add(iso)
+                    year_months.add(iso[:7])
+
+    for m in _MY_ISO_RE.finditer(text):
+        y, mon = int(m.group(1)), int(m.group(2))
+        if 1 <= mon <= 12:
+            year_months.add(f"{y:04d}-{mon:02d}")
+
+    for m in _MY_NATURAL_RE.finditer(text):
+        mon = _MONTH_MAP.get(m.group(1).lower())
+        if mon:
+            year_months.add(f"{int(m.group(2)):04d}-{mon:02d}")
+
+    return iso_dates, year_months
+
+
+_PERIOD_SEP_WS_RE = re.compile(r"\s*([-–/])\s*")
+_PERIOD_TRAILING_PAREN_RE = re.compile(r"\s*\([^)]*\)\s*$")
+
+
+def _normalize_period_token(text: str) -> str:
+    stripped = _PERIOD_TRAILING_PAREN_RE.sub("", text.strip())
+    collapsed = _PERIOD_SEP_WS_RE.sub(r"\1", stripped)
+    return collapsed.replace("–", "-").strip()
+
+
+def _period_matches_corpus(corpus: str, period: str) -> bool:
+    """Match period strings verbatim or across normalized separators/parentheticals and ISO dates."""
+    if _text_contains_verbatim(corpus, period):
+        return True
+
+    norm_period = _normalize_period_token(period)
+    norm_corpus = _PERIOD_SEP_WS_RE.sub(r"\1", corpus).replace("–", "-")
+    if norm_period and _text_contains_verbatim(norm_corpus, norm_period):
+        return True
+
+    p_dates, p_months = _extract_normalized_dates(norm_period or period)
+    if not p_dates and not p_months:
+        return False
+    c_dates, c_months = _extract_normalized_dates(norm_corpus)
+    if p_dates:
+        return bool(p_dates & c_dates)
+    return bool(p_months & c_months)
+
+
+def _entity_matches_corpus(corpus: str, entity: str) -> bool:
+    """Match entity strings verbatim or by normalized token-subset (e.g. 'Annex B' vs 'Warehouse Annex B')."""
+    if _text_contains_verbatim(corpus, entity):
+        return True
+    entity_tokens = _ENTITY_TOKEN_RE.findall(entity.lower())
+    if not entity_tokens:
+        return True
+    corpus_tokens = _ENTITY_TOKEN_RE.findall(corpus.lower())
+    if not corpus_tokens:
+        return False
+
+    norm_entity = " ".join(entity_tokens)
+    norm_corpus = " ".join(corpus_tokens)
+    if norm_entity in norm_corpus:
+        return True
+
+    key_tokens = [t for t in entity_tokens if t not in _ENTITY_NOISE_TOKENS] or entity_tokens
+    return set(key_tokens).issubset(set(corpus_tokens))
+
+
+def _unwrap_candidate_payload(raw_json: Any) -> Any:
+    """Unwrap CandidateAnswer JSON if wrapped under 'CandidateAnswer' or a single outer dict key."""
+    current = raw_json
+    for _ in range(3):
+        if not isinstance(current, dict):
+            break
+        if isinstance(current.get("CandidateAnswer"), dict):
+            current = current["CandidateAnswer"]
+            continue
+        if (
+            len(current) == 1
+            and "question_text" not in current
+            and "answer_text" not in current
+        ):
+            sole_val = next(iter(current.values()))
+            if isinstance(sole_val, dict):
+                current = sole_val
+                continue
+        break
+    return current
+
+
+def _resolve_chunk_alias(value: Any, alias_map: dict[str, str]) -> Any:
+    if not isinstance(value, str):
+        return value
+    key = value.strip().strip("[]").upper()
+    return alias_map.get(key, value)
+
+
+def _resolve_candidate_aliases(raw_json: Any, alias_map: dict[str, str]) -> Any:
+    """Map deterministic [C1]/C1 aliases back to DB chunk_id UUIDs while keeping raw UUIDs intact."""
+    if not isinstance(raw_json, dict) or not alias_map:
+        return raw_json
+
+    resolved = dict(raw_json)
+    if isinstance(resolved.get("cited_chunk_ids"), list):
+        resolved["cited_chunk_ids"] = [
+            _resolve_chunk_alias(cid, alias_map) for cid in resolved["cited_chunk_ids"]
+        ]
+
+    if isinstance(resolved.get("reported_values"), list):
+        new_rvs: list[Any] = []
+        for rv in resolved["reported_values"]:
+            if isinstance(rv, dict) and "chunk_id" in rv:
+                rv_copy = dict(rv)
+                rv_copy["chunk_id"] = _resolve_chunk_alias(rv_copy["chunk_id"], alias_map)
+                new_rvs.append(rv_copy)
+            else:
+                new_rvs.append(rv)
+        resolved["reported_values"] = new_rvs
+
+    if isinstance(resolved.get("calculation_plan"), dict):
+        plan_copy = dict(resolved["calculation_plan"])
+        if isinstance(plan_copy.get("operands"), list):
+            new_ops: list[Any] = []
+            for op in plan_copy["operands"]:
+                if isinstance(op, dict) and op.get("source_chunk_id") is not None:
+                    op_copy = dict(op)
+                    op_copy["source_chunk_id"] = _resolve_chunk_alias(
+                        op_copy["source_chunk_id"], alias_map
+                    )
+                    new_ops.append(op_copy)
+                else:
+                    new_ops.append(op)
+            plan_copy["operands"] = new_ops
+        resolved["calculation_plan"] = plan_copy
+
+    return resolved
 
 
 class AnswerVerifier:
@@ -219,10 +438,10 @@ class AnswerVerifier:
             if _is_negative_raw(rv.raw_text) and "-" not in corpus and "(" not in corpus:
                 checks["constraint_and_context_alignment"] = False
                 failures.append(f"sign_mismatch:{rv.label}={rv.raw_text}")
-            if rv.entity and not _text_contains_verbatim(corpus, rv.entity):
+            if rv.entity and not _entity_matches_corpus(corpus, rv.entity):
                 checks["constraint_and_context_alignment"] = False
                 failures.append(f"entity_mismatch:{rv.entity}_not_in_{cid_str}")
-            if rv.period and not _text_contains_verbatim(corpus, rv.period):
+            if rv.period and not _period_matches_corpus(corpus, rv.period):
                 checks["constraint_and_context_alignment"] = False
                 failures.append(f"period_mismatch:{rv.period}_not_in_{cid_str}")
 
@@ -321,9 +540,9 @@ def persist_answer(conn: psycopg.Connection, answer: VerifiedAnswer) -> UUID:
         INSERT INTO answers (
             answer_id, thread_id, source_id, question_text, origin, status,
             answer_text, reported_values_json, calculation_plan_json,
-            calculated_result_json, cited_chunk_ids, verifier_checks_json
+            calculated_result_json, cited_chunk_ids, verifier_checks_json, created_at
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, clock_timestamp())
         """,
         (
             str(answer.answer_id),
@@ -344,17 +563,18 @@ def persist_answer(conn: psycopg.Connection, answer: VerifiedAnswer) -> UUID:
 
 
 _QA_PROMPT = (
-    "Answer the question strictly from the provided retrieved chunks, parent tables, footnotes, "
-    "and active thread constraints. Do NOT invent or extrapolate numbers. "
+    "Answer the question strictly from the provided retrieved chunks (labeled with short aliases [C1], [C2], ...), "
+    "parent tables, footnotes, and active thread constraints. Do NOT invent or extrapolate numbers. "
+    "Use the short alias (e.g. 'C1', '[C1]') or exact UUID for chunk_id, source_chunk_id, and cited_chunk_ids. "
     "Output strict JSON matching CandidateAnswer: "
     "{'question_text': str, 'answer_text': str, 'is_supported': bool, "
     "'reported_values': [{'label': str, 'raw_text': str, 'unit': str|null, "
-    "'entity': str|null, 'period': str|null, 'chunk_id': uuid}], "
+    "'entity': str|null, 'period': str|null, 'chunk_id': 'C1|uuid'}], "
     "'calculation_plan': {'expression': str, 'operands': [{'name': str, 'reported_value': str, "
-    "'raw_text': str, 'unit': str|null, 'source_chunk_id': uuid}], "
+    "'raw_text': str, 'unit': str|null, 'source_chunk_id': 'C1|uuid'}], "
     "'expected_unit': str|null, 'operation_kind': 'arithmetic|percentage|ratio|custom', "
     "'precision': int|null} | null, "
-    "'cited_chunk_ids': [uuid]}. "
+    "'cited_chunk_ids': ['C1|uuid']}. "
     "If evidence is missing or conflicting, set is_supported=false and cited_chunk_ids=[]."
 )
 
@@ -658,25 +878,10 @@ class QAPipeline:
         source_id: UUID | None,
         conn: psycopg.Connection,
     ) -> CandidateAnswer | None:
-        context_payload = {
-            "question": question_text,
-            "active_constraints": [c.model_dump(mode="json") for c in resolution.active_constraints],
-            "ambiguities": [a.model_dump(mode="json") for a in resolution.ambiguities],
-            "chunks": [
-                {
-                    "chunk_id": str(c.chunk_id),
-                    "chunk_type": c.chunk_type,
-                    "attachment_filename": c.attachment_filename,
-                    "physical_page_num": c.physical_page_num,
-                    "content_text": c.content_text,
-                }
-                for c in retrieval.chunks
-            ],
-            "parent_tables": [t.model_dump(mode="json") for t in retrieval.parent_tables],
-            "footnotes": [f.model_dump(mode="json") for f in retrieval.footnotes],
-        }
-        prompt_text = f"{_QA_PROMPT}\n\nCONTEXT:\n{json.dumps(context_payload)}"
-        max_attempts = 1 + self.settings.vision_max_retries
+        max_attempts = 1 + min(1, self.settings.vision_max_retries)  # max_retries=1
+
+        alias_map = self._build_chunk_alias_map(retrieval)
+        prompt_text = self._build_bounded_prompt(question_text, retrieval, resolution)
 
         for attempt in range(max_attempts):
             timer = StageTimer()
@@ -706,7 +911,9 @@ class QAPipeline:
                 if finish_reason.lower() in {"length", "max_tokens"}:
                     raise ValueError(f"Truncated QA output: {finish_reason}")
 
-                return CandidateAnswer.model_validate(raw_json)
+                unwrapped = _unwrap_candidate_payload(raw_json)
+                mapped = _resolve_candidate_aliases(unwrapped, alias_map)
+                return CandidateAnswer.model_validate(mapped)
             except (httpx.HTTPError, json.JSONDecodeError, ValidationError, ValueError) as exc:
                 logger.warning(
                     "qa_synthesis attempt %d/%d failed via %s/%s: %s",
@@ -720,13 +927,98 @@ class QAPipeline:
                     return None
         return None
 
+    @staticmethod
+    def _build_chunk_alias_map(retrieval: RetrievalResult) -> dict[str, str]:
+        return {f"C{idx}": str(c.chunk_id) for idx, c in enumerate(retrieval.chunks, start=1)}
+
+    def _build_bounded_prompt(
+        self,
+        question_text: str,
+        retrieval: RetrievalResult,
+        resolution: ThreadResolution,
+        *,
+        max_prompt_tokens: int = 4000,
+    ) -> str:
+        """Assemble qa_synthesis context strictly <= max_prompt_tokens."""
+        chunk_dicts = [
+            {
+                "alias": f"[C{idx}]",
+                "chunk_id": f"C{idx}",
+                "chunk_type": c.chunk_type,
+                "attachment_filename": c.attachment_filename,
+                "physical_page_num": c.physical_page_num,
+                "content_text": c.content_text,
+            }
+            for idx, c in enumerate(retrieval.chunks, start=1)
+        ]
+        # Compact parent tables: keep markdown_text without duplicating rows_json
+        table_dicts = [
+            {
+                "table_id": str(t.table_id),
+                "source_id": str(t.source_id),
+                "physical_page_num": t.physical_page_num,
+                "table_title": t.table_title,
+                "detected_unit": t.detected_unit,
+                "markdown_text": t.markdown_text,
+            }
+            for t in retrieval.parent_tables
+        ]
+        footnote_dicts = [f.model_dump(mode="json") for f in retrieval.footnotes]
+        constraints_json = [c.model_dump(mode="json") for c in resolution.active_constraints]
+        ambiguities_json = [a.model_dump(mode="json") for a in resolution.ambiguities]
+
+        def _render() -> str:
+            payload = {
+                "question": question_text,
+                "active_constraints": constraints_json,
+                "ambiguities": ambiguities_json,
+                "chunks": chunk_dicts,
+                "parent_tables": table_dicts,
+                "footnotes": footnote_dicts,
+            }
+            return f"{_QA_PROMPT}\n\nCONTEXT:\n{json.dumps(payload)}"
+
+        def _tok_len(text: str) -> int:
+            try:
+                tok = get_bge_tokenizer(self.settings.embedding_model)
+                return len(tok.encode(text).ids)
+            except Exception:
+                return len(text) // 4
+
+        prompt_text = _render()
+        if _tok_len(prompt_text) <= max_prompt_tokens:
+            return prompt_text
+
+        # First trim oversized parent-table markdown before dropping lower-ranked context
+        for td in reversed(table_dicts):
+            if _tok_len(prompt_text) <= max_prompt_tokens:
+                break
+            md = str(td.get("markdown_text") or "")
+            if len(md) > 600:
+                td["markdown_text"] = md[:600] + "\n... [truncated]"
+                prompt_text = _render()
+
+        while table_dicts and _tok_len(prompt_text) > max_prompt_tokens:
+            table_dicts.pop()
+            prompt_text = _render()
+
+        while footnote_dicts and _tok_len(prompt_text) > max_prompt_tokens:
+            footnote_dicts.pop()
+            prompt_text = _render()
+
+        while len(chunk_dicts) > 1 and _tok_len(prompt_text) > max_prompt_tokens:
+            chunk_dicts.pop()
+            prompt_text = _render()
+
+        return prompt_text
+
     def _call_gemini(self, prompt_text: str, *, model: str) -> tuple[dict[str, Any], int, int, str]:
         return post_gemini_generate_json(
             api_key=self.settings.gemini_api_key,
             model=model,
             parts=[{"text": prompt_text}],
             max_output_tokens=4096,
-            timeout=45.0,
+            timeout=30.0,
             http_client=self._http_client,
         )
 
@@ -739,7 +1031,7 @@ class QAPipeline:
             "options": {"temperature": 0.0},
             "messages": [{"role": "user", "content": prompt_text}],
         }
-        client = self._http_client or httpx.Client(timeout=60.0)
+        client = self._http_client or httpx.Client(timeout=30.0)
         close_client = self._http_client is None
         try:
             resp = client.post(url, json=body)

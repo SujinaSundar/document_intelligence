@@ -6,11 +6,12 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import time
 from typing import Any, Literal
 
 import httpx
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from src.config import Settings, get_settings
 from src.extraction.extractors.base import (
@@ -59,14 +60,52 @@ def _parse_retry_after(resp: httpx.Response | None) -> float | None:
     return max(5.0, min(15.0, parsed))
 
 
+def _coerce_heading_path(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        parts = [str(item).strip() for item in value if item is not None and str(item).strip()]
+        return " > ".join(parts) if parts else None
+    text = str(value).strip()
+    return text or None
+
+
+def _coerce_bbox_norm(value: Any) -> list[float]:
+    fallback = [0.0, 0.0, 1.0, 1.0]
+    current = value
+    while isinstance(current, (list, tuple)) and len(current) == 1 and isinstance(current[0], (list, tuple)):
+        current = current[0]
+    if not isinstance(current, (list, tuple)) or len(current) != 4:
+        return fallback
+    try:
+        nums = [float(v) for v in current]
+    except (TypeError, ValueError):
+        return fallback
+    if not all(math.isfinite(v) for v in nums):
+        return fallback
+    if any(v > 1.0 for v in nums):
+        nums = [v / 1000.0 for v in nums]
+    return [max(0.0, min(1.0, v)) for v in nums]
+
+
 class VisionUnitSchema(BaseModel):
     unit_type: Literal["text", "heading", "footnote", "figure", "chart"] = "text"
     heading_path: str | None = None
     content_text: str
     bbox_norm: list[float] = Field(
-        default_factory=lambda: [0.0, 0.0, 1000.0, 1000.0],
-        description="Normalized [x0, y0, x1, y1] in 0..1000 image coordinates.",
+        default_factory=lambda: [0.0, 0.0, 1.0, 1.0],
+        description="Normalized [x0, y0, x1, y1] in 0..1 (or 0..1000 coerced) image coordinates.",
     )
+
+    @field_validator("heading_path", mode="before")
+    @classmethod
+    def _normalize_heading_path(cls, value: Any) -> str | None:
+        return _coerce_heading_path(value)
+
+    @field_validator("bbox_norm", mode="before")
+    @classmethod
+    def _normalize_bbox_norm(cls, value: Any) -> list[float]:
+        return _coerce_bbox_norm(value)
 
 
 class VisionTableSchema(BaseModel):
@@ -75,8 +114,13 @@ class VisionTableSchema(BaseModel):
     rows: list[list[str]] = Field(default_factory=list)
     detected_unit: str | None = None
     bbox_norm: list[float] = Field(
-        default_factory=lambda: [0.0, 0.0, 1000.0, 1000.0],
+        default_factory=lambda: [0.0, 0.0, 1.0, 1.0],
     )
+
+    @field_validator("bbox_norm", mode="before")
+    @classmethod
+    def _normalize_bbox_norm(cls, value: Any) -> list[float]:
+        return _coerce_bbox_norm(value)
 
 
 class VisionPageSchema(BaseModel):
@@ -100,8 +144,11 @@ _VISION_PROMPT = (
 
 def _norm_bbox(coords: list[float], img_w: int, img_h: int) -> BBox:
     if len(coords) != 4:
-        return BBox(x0=0.0, y0=0.0, x1=1000.0, y1=1000.0, coord_space="norm_1000", width=1000.0, height=1000.0)
-    x0, y0, x1, y1 = [max(0.0, min(1000.0, float(v))) for v in coords]
+        return BBox(x0=0.0, y0=0.0, x1=1000.0, y1=1000.0, coord_space="norm_1000", width=float(img_w), height=float(img_h))
+    vals = [float(v) for v in coords]
+    # Coerced VisionUnitSchema/VisionTableSchema bbox_norm values live in 0..1; project to BBox norm_1000.
+    scale = 1000.0 if all(0.0 <= v <= 1.0 for v in vals) else 1.0
+    x0, y0, x1, y1 = [max(0.0, min(1000.0, v * scale)) for v in vals]
     return BBox(
         x0=min(x0, x1),
         y0=min(y0, y1),

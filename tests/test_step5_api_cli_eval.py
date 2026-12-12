@@ -223,3 +223,219 @@ def test_cli_and_evaluate_on_unseen_fixture(tmp_path: Path, monkeypatch) -> None
     assert report.reranker_ablation.with_reranker.query_count == 3
     assert report.total_ai_calls > 0
     get_settings.cache_clear()
+
+
+def test_cli_retry_needs_review_updates_only_failed_pages(tmp_path: Path, monkeypatch) -> None:
+    """Verify retry-needs-review processes only needs_review pages and leaves completed pages untouched."""
+    import io
+    from PIL import Image, ImageDraw, ImageFont
+    import httpx
+    from src.db.repository import ingest_eml_payloads, verify_readback
+    from src.extraction.extractors.vision_llm import VisionLLMExtractor
+
+    monkeypatch.setenv("LOCAL_ONLY", "true")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:39992")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("RAW_ATTACHMENTS_DIR", str(tmp_path / "raw"))
+    monkeypatch.setenv("QUARANTINE_DIR", str(tmp_path / "quarantine"))
+    monkeypatch.setenv("EXTRACTION_CACHE_DIR", str(tmp_path / "cache"))
+    get_settings.cache_clear()
+
+    # Build a 3-page PDF:
+    # Page 1: clean digital text -> completed by PyMuPDF
+    # Pages 2 & 3: chart title OCR + solid chart bars -> escalate in LOCAL_ONLY unreachable Ollama -> needs_review
+    doc = pymupdf.open()
+    doc.new_page(width=612, height=792).insert_textbox(
+        pymupdf.Rect(50, 50, 560, 220),
+        "Approved Baseline Contract: Standard freight fee is $320.00 per shipment.",
+        fontsize=12,
+    )
+    try:
+        chart_font: ImageFont.ImageFont = ImageFont.truetype("arial.ttf", size=28)
+    except OSError:
+        chart_font = ImageFont.load_default()
+    for idx_bar, offset in enumerate((0, 90)):
+        p_chart = doc.new_page(width=612, height=792)
+        chart_img = Image.new("RGB", (900, 1200), "white")
+        dc = ImageDraw.Draw(chart_img)
+        dc.text((120, 80), f"QUARTERLY CHART SUMMARY PART {idx_bar + 2}", fill="black", font=chart_font)
+        dc.rectangle([120, 400 + offset, 260, 1020], fill="black")
+        dc.rectangle([380, 260 + offset, 520, 1020], fill="black")
+        dc.rectangle([640, 320 + idx_bar * 60, 780, 1020], fill="black")
+        buf = io.BytesIO()
+        chart_img.save(buf, format="PNG")
+        p_chart.insert_image(pymupdf.Rect(40, 40, 570, 750), stream=buf.getvalue())
+
+    pdf_bytes = doc.tobytes()
+    uid = uuid4().hex[:8]
+    eml = EmailMessage()
+    eml["Message-ID"] = f"<retry-{uid}@ops.example>"
+    eml["From"] = "Ops <ops@ops.example>"
+    eml["To"] = "Finance <fin@ops.example>"
+    eml["Subject"] = f"Retry Test {uid}"
+    eml["Date"] = "Thu, 11 Dec 2025 10:00:00 +0000"
+    eml.set_content("Please check attached charts. What is the freight fee?")
+    eml.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename="mixed_retry.pdf")
+
+    cfg = get_settings()
+    apply_schema(settings=cfg)
+    with get_connection(cfg) as conn:
+        summary = ingest_eml_payloads(conn, [("retry_test.eml", eml.as_bytes())], settings=cfg, resolve_thread=False)
+        conn.commit()
+        tid = summary.thread_id
+        sid = summary.sources[0].source_id
+
+        pm_before = conn.execute(
+            """
+            SELECT physical_page_num, status, selected_tool, escalated_to_vlm, confidence
+            FROM page_manifest
+            WHERE source_id = %s
+            ORDER BY physical_page_num
+            """,
+            (str(sid),),
+        ).fetchall()
+        assert [(r["physical_page_num"], r["status"]) for r in pm_before] == [
+            (1, "completed"),
+            (2, "needs_review"),
+            (3, "needs_review"),
+        ]
+        p1_chunk_ids_before = [
+            str(r["chunk_id"])
+            for r in conn.execute(
+                "SELECT chunk_id FROM chunks WHERE source_id = %s AND physical_page_num = 1 ORDER BY chunk_id",
+                (str(sid),),
+            ).fetchall()
+        ]
+        p1_unit_ids_before = [
+            str(r["unit_id"])
+            for r in conn.execute(
+                "SELECT unit_id FROM extracted_units WHERE source_id = %s AND physical_page_num = 1 ORDER BY unit_id",
+                (str(sid),),
+            ).fetchall()
+        ]
+        assert len(p1_chunk_ids_before) >= 1
+
+    # Mock VisionLLMExtractor + sleep for CLI retry-needs-review
+    monkeypatch.setenv("LOCAL_ONLY", "false")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-retry-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    get_settings.cache_clear()
+
+    vlm_calls: list[int] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr("src.db.repository.time.sleep", lambda sec: sleeps.append(float(sec)))
+
+    def _mock_gemini_retry(request: httpx.Request) -> httpx.Response:
+        call_num = len(vlm_calls) + 2
+        vlm_calls.append(call_num)
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "units": [
+                                                {
+                                                    "unit_type": "chart",
+                                                    "content_text": f"Recovered Chart Metrics Page {call_num}: Q1=$450, Q2=$780",
+                                                    "bbox_norm": [40, 40, 960, 960],
+                                                }
+                                            ],
+                                            "tables": [],
+                                            "confidence": 0.94,
+                                        }
+                                    )
+                                }
+                            ]
+                        },
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 310, "candidatesTokenCount": 55},
+            },
+        )
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(_mock_gemini_retry))
+    monkeypatch.setattr(
+        "src.db.repository.VisionLLMExtractor",
+        lambda settings=None, telemetry=None: VisionLLMExtractor(
+            settings=settings, telemetry=telemetry, http_client=mock_client
+        ),
+    )
+
+    runner = CliRunner()
+    res = runner.invoke(cli_app, ["retry-needs-review", str(sid), "--delay-seconds", "1.5"])
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output)
+    assert payload["source_id"] == str(sid)
+    assert payload["retried_pages"] == [2, 3]
+    assert payload["recovered_pages"] == [2, 3]
+    assert payload["still_needs_review"] == []
+    assert payload["updated_chunks"] >= 2
+    assert len(vlm_calls) == 2
+    assert sleeps == [1.5]
+
+    # Verify Page 1 stayed completely untouched while Pages 2 & 3 recovered cleanly
+    with get_connection(get_settings()) as conn:
+        pm_after = conn.execute(
+            """
+            SELECT physical_page_num, status, selected_tool, escalated_to_vlm, confidence
+            FROM page_manifest
+            WHERE source_id = %s
+            ORDER BY physical_page_num
+            """,
+            (str(sid),),
+        ).fetchall()
+        assert [(r["physical_page_num"], r["status"], r["escalated_to_vlm"]) for r in pm_after] == [
+            (1, "completed", False),
+            (2, "escalated", True),
+            (3, "escalated", True),
+        ]
+        assert pm_after[0]["selected_tool"] == pm_before[0]["selected_tool"]
+        assert "vision_llm" in str(pm_after[1]["selected_tool"])
+        assert "vision_llm" in str(pm_after[2]["selected_tool"])
+
+        p1_chunk_ids_after = [
+            str(r["chunk_id"])
+            for r in conn.execute(
+                "SELECT chunk_id FROM chunks WHERE source_id = %s AND physical_page_num = 1 ORDER BY chunk_id",
+                (str(sid),),
+            ).fetchall()
+        ]
+        p1_unit_ids_after = [
+            str(r["unit_id"])
+            for r in conn.execute(
+                "SELECT unit_id FROM extracted_units WHERE source_id = %s AND physical_page_num = 1 ORDER BY unit_id",
+                (str(sid),),
+            ).fetchall()
+        ]
+        assert p1_chunk_ids_after == p1_chunk_ids_before
+        assert p1_unit_ids_after == p1_unit_ids_before
+
+        recovered_chunks = conn.execute(
+            """
+            SELECT physical_page_num, content_text, token_count, (embedding IS NOT NULL) AS has_emb
+            FROM chunks
+            WHERE source_id = %s AND physical_page_num IN (2, 3)
+            ORDER BY physical_page_num
+            """,
+            (str(sid),),
+        ).fetchall()
+        assert len(recovered_chunks) == 2
+        assert all(c["has_emb"] and c["token_count"] <= 420 for c in recovered_chunks)
+        assert "Recovered Chart Metrics Page 2" in recovered_chunks[0]["content_text"]
+        assert "Recovered Chart Metrics Page 3" in recovered_chunks[1]["content_text"]
+
+        vlm_logs = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM ai_call_logs WHERE source_id = %s AND stage = 'extract_vision_llm' AND provider = 'gemini'",
+            (str(sid),),
+        ).fetchone()["cnt"]
+        assert vlm_logs == 2
+
+        rb = verify_readback(conn, tid)
+        assert rb.passed is True
+    get_settings.cache_clear()

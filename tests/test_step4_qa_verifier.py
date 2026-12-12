@@ -694,3 +694,719 @@ def test_retriever_reranker_ablation_metrics(tmp_path: Path) -> None:
             f"MRR={ablation.delta_mrr:+.4f} "
             f"latency_ms={ablation.delta_latency_ms:+.2f}"
         )
+
+
+def test_step4_echo_guard_rerank_cap_token_budget_unwrap_and_verifier_normalization(
+    tmp_path: Path,
+) -> None:
+    """Verify email question-echo prevention, 10-doc rerank cap, <=4k token prompt, JSON unwrap, and date/entity normalization."""
+    from src.indexing.chunker import ChunkRecord, get_bge_tokenizer
+    from src.indexing.embedder import BGEEmbedder
+    from src.intake.email_parser import ExtractedAttachment
+    from src.qa.retriever import RetrievedChunk, RetrievalResult
+    from src.qa.thread_resolver import ThreadResolution
+
+    settings = Settings(
+        local_only=False,
+        gemini_api_key="fake-key",
+        gemini_model="gemini-3.5-flash-lite",
+        data_dir=tmp_path,
+        raw_attachments_dir=tmp_path / "raw",
+        quarantine_dir=tmp_path / "quarantine",
+        extraction_cache_dir=tmp_path / "cache",
+    )
+    apply_schema(settings=settings)
+
+    # 1. Verifier date normalization & entity token-subset matching
+    cid_norm = uuid4()
+    eml = EmailMessage()
+    eml["Message-ID"] = f"<norm-{uuid4().hex[:8]}@example.com>"
+    eml["From"] = "Ops <ops@example.com>"
+    eml["To"] = "Fin <fin@example.com>"
+    eml["Subject"] = "Audit Verification"
+    eml["Date"] = "Tue, 08 Dec 2026 10:00:00 +0000"
+    eml.set_content("Audit check.")
+    parsed = parse_eml_bytes(eml.as_bytes(), "norm.eml")
+
+    # Build 12 PDF prose chunks + 2 email question-echo chunks + 1 oversized parent table (> 10k chars)
+    with get_connection(settings) as conn:
+        tid = resolve_or_create_thread(conn, parsed)
+        upsert_thread_messages(conn, tid, parsed.messages)
+        att = ExtractedAttachment(
+            filename="audit_schedule.pdf",
+            content_type="application/pdf",
+            raw_bytes=b"%PDF-1.4",
+            sha256="audit123" * 8,
+            byte_size=8,
+        )
+        sid = create_source_record(conn, thread=parsed, attachment=att, thread_id=tid, status="indexed")
+
+        big_table_id = uuid4()
+        big_rows = [[f"Line Item {i}", "2026-12-08", f"${100 + i}.00"] for i in range(180)]
+        big_md = "| Item | Date | Cost |\n| --- | --- | --- |\n" + "\n".join(
+            f"| {r[0]} | {r[1]} | {r[2]} |" for r in big_rows
+        )
+        conn.execute(
+            """
+            INSERT INTO structured_tables (
+                table_id, source_id, physical_page_num, table_title,
+                flattened_headers, rows_json, markdown_text, row_count, col_count
+            )
+            VALUES (%s, %s, 1, 'Large Cost Ledger', '["Item","Date","Cost"]'::jsonb, %s::jsonb, %s, %s, 3)
+            """,
+            (str(big_table_id), str(sid), json.dumps(big_rows), big_md, len(big_rows)),
+        )
+
+        target_chunk = ChunkRecord(
+            chunk_id=cid_norm,
+            thread_id=tid,
+            source_id=sid,
+            physical_page_num=1,
+            chunk_type="table_row_group",
+            parent_table_id=big_table_id,
+            token_count=32,
+            content_text="Warehouse Annex B audit fee was $5,400.00 on 8 December 2026 under Northwind Logistics - Annex B.",
+        )
+        pdf_chunks = [target_chunk] + [
+            ChunkRecord(
+                chunk_id=uuid4(),
+                thread_id=tid,
+                source_id=sid,
+                physical_page_num=(i % 5) + 1,
+                chunk_type="prose",
+                token_count=20,
+                content_text=f"Supporting ledger schedule entry {i} for Warehouse Annex B fee verification.",
+            )
+            for i in range(11)
+        ]
+        email_echo_chunks = [
+            ChunkRecord(
+                chunk_id=uuid4(),
+                thread_id=tid,
+                source_id=None,
+                physical_page_num=None,
+                chunk_type="email_message",
+                token_count=22,
+                content_text="[Email #1] Question: What is the Warehouse Annex B audit fee on 8 December 2026?",
+            ),
+            ChunkRecord(
+                chunk_id=uuid4(),
+                thread_id=tid,
+                source_id=None,
+                physical_page_num=None,
+                chunk_type="email_message",
+                token_count=20,
+                content_text="[Email #2] Please verify the Warehouse Annex B audit fee as of 8 December 2026.",
+            ),
+        ]
+        embedder = BGEEmbedder(settings=settings)
+        embedder.index_chunks(conn, pdf_chunks, source_id=sid, thread_id=tid)
+        embedder.index_chunks(conn, email_echo_chunks, source_id=None, thread_id=tid)
+        conn.commit()
+
+        # Verify date normalization (ISO '2026-12-08' matches '8 December 2026') & entity token-subset ('Annex B')
+        verifier = AnswerVerifier()
+        ok_cand = CandidateAnswer(
+            question_text="What is the Warehouse Annex B audit fee?",
+            answer_text="The Warehouse Annex B audit fee is $5,400.00.",
+            is_supported=True,
+            reported_values=[
+                ReportedValue(
+                    label="audit_fee",
+                    raw_text="$5,400.00",
+                    unit="USD",
+                    entity="Annex B",
+                    period="2026-12-08",
+                    chunk_id=cid_norm,
+                )
+            ],
+            cited_chunk_ids=[cid_norm],
+        )
+        ver_ok = verifier.verify(conn, ok_cand, thread_id=tid)
+        assert ver_ok.status == "VERIFIED", ver_ok.verifier_checks.failure_reasons
+
+        # Wrong date and hallucinated entity must still fail deterministically
+        bad_cand = CandidateAnswer(
+            question_text="What is the audit fee?",
+            answer_text="$5,400.00",
+            is_supported=True,
+            reported_values=[
+                ReportedValue(
+                    label="audit_fee",
+                    raw_text="$5,400.00",
+                    entity="Mars Lunar Base",
+                    period="2031-05-01",
+                    chunk_id=cid_norm,
+                )
+            ],
+            cited_chunk_ids=[cid_norm],
+        )
+        ver_bad = verifier.verify(conn, bad_cand, thread_id=tid)
+        assert ver_bad.status == "UNSUPPORTED"
+        assert any("entity_mismatch" in r for r in ver_bad.verifier_checks.failure_reasons)
+        assert any("period_mismatch" in r for r in ver_bad.verifier_checks.failure_reasons)
+
+        # 2. Verify retriever reserves >=80% slots for PDF chunks, caps reranker to <=10 docs, and caps table text
+        telemetry = TelemetryLogger(conn=conn)
+        retriever = HybridRetriever(settings=settings, telemetry=telemetry, embedder=embedder)
+        ret = retriever.retrieve(
+            conn,
+            "What is the Warehouse Annex B audit fee on 8 December 2026?",
+            thread_id=tid,
+            top_k=5,
+            pool_k=20,
+            use_reranker=True,
+        )
+        non_email_count = sum(1 for c in ret.chunks if c.chunk_type != "email_message")
+        assert non_email_count >= 4  # >= 80% of 5
+        rerank_events = [e for e in telemetry.events if e.stage == "rerank"]
+        assert rerank_events and rerank_events[-1].call_count <= 10
+        assert ret.parent_tables and len(ret.parent_tables[0].markdown_text) <= 2500
+
+        # 3. Verify qa_synthesis prompt context <= 4,000 tokens, wrapped CandidateAnswer JSON unwrap, and 30s timeout / max_retries=1
+        seen_timeouts: list[float] = []
+        synth_calls = {"count": 0}
+
+        def _wrapped_gemini_handler(request: httpx.Request) -> httpx.Response:
+            synth_calls["count"] += 1
+            seen_timeouts.append(float(request.extensions.get("timeout", {}).get("read", 0.0)))
+            if synth_calls["count"] == 1:
+                # Simulate wrapped CandidateAnswer inside single nested key + finishReason=STOP after retry test via HTTP 500 first
+                return httpx.Response(500, json={"error": "transient"})
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "CandidateAnswer": {
+                                                    "question_text": "What is the audit fee?",
+                                                    "answer_text": "Warehouse Annex B audit fee is $5,400.00.",
+                                                    "is_supported": True,
+                                                    "reported_values": [
+                                                        {
+                                                            "label": "audit_fee",
+                                                            "raw_text": "$5,400.00",
+                                                            "unit": "USD",
+                                                            "entity": "Annex B",
+                                                            "period": "2026-12-08",
+                                                            "chunk_id": str(cid_norm),
+                                                        }
+                                                    ],
+                                                    "calculation_plan": None,
+                                                    "cited_chunk_ids": [str(cid_norm)],
+                                                }
+                                            }
+                                        )
+                                    }
+                                ]
+                            },
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 400, "candidatesTokenCount": 90},
+                },
+            )
+
+        qa = QAPipeline(
+            settings=settings,
+            telemetry=telemetry,
+            retriever=retriever,
+            http_client=httpx.Client(transport=httpx.MockTransport(_wrapped_gemini_handler), timeout=30.0),
+        )
+        prompt_built = qa._build_bounded_prompt(
+            "What is the Warehouse Annex B audit fee?",
+            ret,
+            ThreadResolution(),
+        )
+        prompt_tokens = len(get_bge_tokenizer(settings.embedding_model).encode(prompt_built).ids)
+        assert prompt_tokens <= 4000
+
+        cand = qa._try_ai_synthesize(
+            "What is the audit fee?",
+            ret,
+            ThreadResolution(),
+            provider="gemini",
+            model=settings.gemini_model,
+            source_id=sid,
+            conn=conn,
+        )
+        assert synth_calls["count"] == 2  # initial attempt + max_retries=1
+        assert cand is not None and cand.is_supported is True
+        assert cand.reported_values[0].entity == "Annex B"
+        verified_wrapped = verifier.verify(conn, cand, thread_id=tid)
+        assert verified_wrapped.status == "VERIFIED"
+
+
+def test_step4_period_hyphen_parens_and_chunk_alias_resolution(tmp_path: Path) -> None:
+    """Verify spaced hyphen/slash period normalization, trailing parenthetical stripping, and [C1] alias resolution."""
+    from src.indexing.chunker import ChunkRecord
+    from src.indexing.embedder import BGEEmbedder
+    from src.intake.email_parser import ExtractedAttachment
+    from src.qa.retriever import RetrievedChunk, RetrievalResult
+    from src.qa.thread_resolver import ThreadResolution
+    from src.qa.verifier import _period_matches_corpus
+
+    # 1. Direct unit checks on _period_matches_corpus
+    assert _period_matches_corpus("Consolidated net expenditure 2024-25 was $1,200.00.", "2024 - 25 (restated)") is True
+    assert _period_matches_corpus("FY 2024 – 25 audited result", "2024-25 (provisional)") is True
+    assert _period_matches_corpus("Filed 08/12/2026 final return", "2026 - 12 - 08 (final)") is True
+    assert _period_matches_corpus("Year 2024-25 result", "2027 - 28 (restated)") is False
+
+    # 2. End-to-end [C1] / [C2] alias resolution in qa_synthesis + verifier
+    settings = Settings(
+        local_only=False,
+        gemini_api_key="fake-key",
+        gemini_model="gemini-3.5-flash-lite",
+        data_dir=tmp_path,
+        raw_attachments_dir=tmp_path / "raw",
+        quarantine_dir=tmp_path / "quarantine",
+        extraction_cache_dir=tmp_path / "cache",
+    )
+    apply_schema(settings=settings)
+
+    eml = EmailMessage()
+    eml["Message-ID"] = f"<alias-{uuid4().hex[:8]}@example.com>"
+    eml["From"] = "Ops <ops@example.com>"
+    eml["To"] = "Fin <fin@example.com>"
+    eml["Subject"] = "Alias Resolution Check"
+    eml["Date"] = "Sat, 12 Dec 2026 10:00:00 +0000"
+    eml.set_content("Alias check.")
+    parsed = parse_eml_bytes(eml.as_bytes(), "alias.eml")
+
+    cid1 = uuid4()
+    cid2 = uuid4()
+    with get_connection(settings) as conn:
+        tid = resolve_or_create_thread(conn, parsed)
+        upsert_thread_messages(conn, tid, parsed.messages)
+        att = ExtractedAttachment(
+            filename="fy_schedule.pdf",
+            content_type="application/pdf",
+            raw_bytes=b"%PDF-1.4",
+            sha256="alias123" * 8,
+            byte_size=8,
+        )
+        sid = create_source_record(conn, thread=parsed, attachment=att, thread_id=tid, status="indexed")
+        ch1 = ChunkRecord(
+            chunk_id=cid1,
+            thread_id=tid,
+            source_id=sid,
+            physical_page_num=1,
+            chunk_type="prose",
+            token_count=20,
+            content_text="Baseline contract fee in 2024-25 was $1,000.00.",
+        )
+        ch2 = ChunkRecord(
+            chunk_id=cid2,
+            thread_id=tid,
+            source_id=sid,
+            physical_page_num=2,
+            chunk_type="prose",
+            token_count=20,
+            content_text="Surcharge fee in 2024-25 was $250.00.",
+        )
+        embedder = BGEEmbedder(settings=settings)
+        embedder.index_chunks(conn, [ch1, ch2], source_id=sid, thread_id=tid)
+        conn.commit()
+
+        ret = RetrievalResult(
+            query="What is baseline plus surcharge for 2024-25?",
+            chunks=[
+                RetrievedChunk(
+                    chunk_id=cid1,
+                    thread_id=tid,
+                    source_id=sid,
+                    physical_page_num=1,
+                    chunk_type="prose",
+                    content_text=ch1.content_text,
+                    attachment_filename="fy_schedule.pdf",
+                    rrf_score=0.9,
+                    rerank_score=0.9,
+                ),
+                RetrievedChunk(
+                    chunk_id=cid2,
+                    thread_id=tid,
+                    source_id=sid,
+                    physical_page_num=2,
+                    chunk_type="prose",
+                    content_text=ch2.content_text,
+                    attachment_filename="fy_schedule.pdf",
+                    rrf_score=0.8,
+                    rerank_score=0.8,
+                ),
+            ],
+        )
+
+        captured_prompt: dict[str, str] = {}
+
+        def _alias_gemini_handler(request: httpx.Request) -> httpx.Response:
+            captured_prompt["body"] = request.content.decode("utf-8")
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "question_text": "What is baseline plus surcharge for 2024-25?",
+                                                "answer_text": "Combined total is $1,250.00.",
+                                                "is_supported": True,
+                                                "reported_values": [
+                                                    {
+                                                        "label": "baseline",
+                                                        "raw_text": "$1,000.00",
+                                                        "unit": "USD",
+                                                        "period": "2024 - 25 (restated)",
+                                                        "chunk_id": "[C1]",
+                                                    }
+                                                ],
+                                                "calculation_plan": {
+                                                    "expression": "base + surcharge",
+                                                    "operands": [
+                                                        {
+                                                            "name": "base",
+                                                            "reported_value": "1000.00",
+                                                            "raw_text": "$1,000.00",
+                                                            "unit": "USD",
+                                                            "source_chunk_id": "[C1]",
+                                                        },
+                                                        {
+                                                            "name": "surcharge",
+                                                            "reported_value": "250.00",
+                                                            "raw_text": "$250.00",
+                                                            "unit": "USD",
+                                                            "source_chunk_id": "C2",
+                                                        },
+                                                    ],
+                                                    "expected_unit": "USD",
+                                                    "operation_kind": "arithmetic",
+                                                    "precision": 2,
+                                                },
+                                                "cited_chunk_ids": ["[C1]", str(cid2)],
+                                            }
+                                        )
+                                    }
+                                ]
+                            },
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 300, "candidatesTokenCount": 90},
+                },
+            )
+
+        qa = QAPipeline(
+            settings=settings,
+            telemetry=TelemetryLogger(conn=conn),
+            http_client=httpx.Client(transport=httpx.MockTransport(_alias_gemini_handler), timeout=30.0),
+        )
+        cand = qa._try_ai_synthesize(
+            "What is baseline plus surcharge for 2024-25?",
+            ret,
+            ThreadResolution(),
+            provider="gemini",
+            model=settings.gemini_model,
+            source_id=sid,
+            conn=conn,
+        )
+        assert "[C1]" in captured_prompt["body"]
+        assert "[C2]" in captured_prompt["body"]
+        assert cand is not None
+        assert cand.cited_chunk_ids == [cid1, cid2]
+        assert cand.reported_values[0].chunk_id == cid1
+        assert cand.calculation_plan is not None
+        assert cand.calculation_plan.operands[0].source_chunk_id == cid1
+        assert cand.calculation_plan.operands[1].source_chunk_id == cid2
+
+        verified = AnswerVerifier().verify(conn, cand, thread_id=tid)
+        assert verified.status == "VERIFIED", verified.verifier_checks.failure_reasons
+        assert verified.calculated_result is not None
+        assert verified.calculated_result.calculated_decimal == Decimal("1250.00")
+
+
+def test_step4_small_thread_hnsw_no_starvation_and_concat_ocr_trgm(tmp_path: Path) -> None:
+    """Verify scoped dense search avoids HNSW post-filter starvation and pg_trgm matches concatenated OCR tokens."""
+    from src.indexing.chunker import ChunkRecord
+    from src.indexing.embedder import BGEEmbedder
+    from src.intake.email_parser import ExtractedAttachment
+
+    settings = Settings(
+        local_only=True,
+        data_dir=tmp_path,
+        raw_attachments_dir=tmp_path / "raw",
+        quarantine_dir=tmp_path / "quarantine",
+        extraction_cache_dir=tmp_path / "cache",
+    )
+    apply_schema(settings=settings)
+    embedder = BGEEmbedder(settings=settings)
+
+    big_eml = EmailMessage()
+    big_eml["Message-ID"] = f"<big-distractor-{uuid4().hex[:8]}@example.com>"
+    big_eml["From"] = "Ops <ops@example.com>"
+    big_eml["To"] = "Sec <sec@example.com>"
+    big_eml["Subject"] = "Large Unrelated SOC-2 Archive"
+    big_eml["Date"] = "Fri, 11 Dec 2026 09:00:00 +0000"
+    big_eml.set_content("Archive thread.")
+    big_parsed = parse_eml_bytes(big_eml.as_bytes(), "big.eml")
+
+    small_eml = EmailMessage()
+    small_eml["Message-ID"] = f"<small-target-{uuid4().hex[:8]}@example.com>"
+    small_eml["From"] = "IT <it@example.com>"
+    small_eml["To"] = "Sec <sec@example.com>"
+    small_eml["Subject"] = "Small Ticket Security Addendum"
+    small_eml["Date"] = "Sat, 12 Dec 2026 11:00:00 +0000"
+    small_eml.set_content("Small ticket.")
+    small_parsed = parse_eml_bytes(small_eml.as_bytes(), "small.eml")
+
+    small_c1 = uuid4()
+    small_c2 = uuid4()
+
+    with get_connection(settings) as conn:
+        big_tid = resolve_or_create_thread(conn, big_parsed)
+        upsert_thread_messages(conn, big_tid, big_parsed.messages)
+        big_att = ExtractedAttachment(
+            filename="big_archive.pdf",
+            content_type="application/pdf",
+            raw_bytes=b"%PDF-1.4-big",
+            sha256=("big" + uuid4().hex * 2)[:64],
+            byte_size=12,
+        )
+        big_sid = create_source_record(conn, thread=big_parsed, attachment=big_att, thread_id=big_tid, status="indexed")
+        distractor_chunks = [
+            ChunkRecord(
+                chunk_id=uuid4(),
+                thread_id=big_tid,
+                source_id=big_sid,
+                physical_page_num=i + 1,
+                chunk_type="prose",
+                token_count=20,
+                content_text=f"SOC-2 certification ID compliance SLA uptime reference item #{i + 1}.",
+            )
+            for i in range(80)
+        ]
+        embedder.index_chunks(conn, distractor_chunks, source_id=big_sid, thread_id=big_tid)
+
+        small_tid = resolve_or_create_thread(conn, small_parsed)
+        upsert_thread_messages(conn, small_tid, small_parsed.messages)
+        small_att = ExtractedAttachment(
+            filename="security_addendum_scan.pdf",
+            content_type="application/pdf",
+            raw_bytes=b"%PDF-1.4-small",
+            sha256=("sml" + uuid4().hex * 2)[:64],
+            byte_size=14,
+        )
+        small_sid = create_source_record(conn, thread=small_parsed, attachment=small_att, thread_id=small_tid, status="indexed")
+        small_chunks = [
+            ChunkRecord(
+                chunk_id=small_c1,
+                thread_id=small_tid,
+                source_id=small_sid,
+                physical_page_num=1,
+                chunk_type="prose",
+                token_count=18,
+                content_text="SOC-2CertificationID:SOC2-STR-88412 | Renewal notice period is 45 days.",
+            ),
+            ChunkRecord(
+                chunk_id=small_c2,
+                thread_id=small_tid,
+                source_id=small_sid,
+                physical_page_num=1,
+                chunk_type="prose",
+                token_count=18,
+                content_text="Plan B Enterprise SLA uptime commitment is 99.95% with 24/7 support.",
+            ),
+        ]
+        embedder.index_chunks(conn, small_chunks, source_id=small_sid, thread_id=small_tid)
+        conn.commit()
+
+        retriever = HybridRetriever(settings=settings, embedder=embedder)
+
+        dense_rows = retriever._dense_search(
+            conn,
+            "What is the SOC-2 certification ID?",
+            "c.thread_id = %s",
+            [str(small_tid)],
+            limit=10,
+        )
+        assert {UUID(str(r["chunk_id"])) for r in dense_rows} == {small_c1, small_c2}
+
+        trgm_rows = retriever._trgm_search(
+            conn,
+            "What is the SOC-2 certification ID?",
+            "c.thread_id = %s",
+            [str(small_tid)],
+            limit=10,
+        )
+        assert trgm_rows
+        assert UUID(str(trgm_rows[0]["chunk_id"])) == small_c1
+
+        result = retriever.retrieve(
+            conn,
+            "What is the SOC-2 certification ID and Plan B SLA uptime?",
+            thread_id=small_tid,
+            top_k=5,
+            use_reranker=False,
+        )
+        retrieved_by_id = {c.chunk_id: c for c in result.chunks}
+        assert {small_c1, small_c2}.issubset(retrieved_by_id.keys())
+        assert "dense" in retrieved_by_id[small_c1].matched_signals
+        assert "trgm" in retrieved_by_id[small_c1].matched_signals
+
+
+def test_step4_phrase_constraints_preserve_comparison_tables_and_incidental_words(tmp_path: Path) -> None:
+    """Ensure non-PDF excluded_terms do not drop comparison tables or unrelated PDFs with incidental words."""
+    from src.indexing.chunker import ChunkRecord
+    from src.indexing.embedder import BGEEmbedder
+    from src.intake.email_parser import ExtractedAttachment
+    from src.qa.thread_resolver import ActiveConstraint
+
+    settings = Settings(
+        local_only=True,
+        data_dir=tmp_path,
+        raw_attachments_dir=tmp_path / "raw",
+        quarantine_dir=tmp_path / "quarantine",
+        extraction_cache_dir=tmp_path / "cache",
+    )
+    apply_schema(settings=settings)
+    embedder = BGEEmbedder(settings=settings)
+
+    eml = EmailMessage()
+    eml["Message-ID"] = f"<phrase-constraint-{uuid4().hex[:8]}@example.com>"
+    eml["From"] = "Ops <ops@example.com>"
+    eml["To"] = "Proc <proc@example.com>"
+    eml["Subject"] = "Hosting Renewal"
+    eml["Date"] = "Sat, 12 Dec 2026 12:00:00 +0000"
+    eml.set_content("Use Plan B (Enterprise) instead of Plan A (Standard).")
+    parsed = parse_eml_bytes(eml.as_bytes(), "constraint_test.eml")
+
+    tbl_cid = uuid4()
+    sec_cid = uuid4()
+    draft_cid = uuid4()
+
+    with get_connection(settings) as conn:
+        tid = resolve_or_create_thread(conn, parsed)
+        upsert_thread_messages(conn, tid, parsed.messages)
+
+        quote_att = ExtractedAttachment(
+            filename="quote_schedule.pdf",
+            content_type="application/pdf",
+            raw_bytes=b"%PDF-quote",
+            sha256=("quo" + uuid4().hex * 2)[:64],
+            byte_size=10,
+        )
+        sec_att = ExtractedAttachment(
+            filename="security_addendum.pdf",
+            content_type="application/pdf",
+            raw_bytes=b"%PDF-sec",
+            sha256=("sec" + uuid4().hex * 2)[:64],
+            byte_size=8,
+        )
+        draft_att = ExtractedAttachment(
+            filename="draft_quote.pdf",
+            content_type="application/pdf",
+            raw_bytes=b"%PDF-draft",
+            sha256=("drf" + uuid4().hex * 2)[:64],
+            byte_size=10,
+        )
+        quote_sid = create_source_record(conn, thread=parsed, attachment=quote_att, thread_id=tid, status="indexed")
+        sec_sid = create_source_record(conn, thread=parsed, attachment=sec_att, thread_id=tid, status="indexed")
+        draft_sid = create_source_record(conn, thread=parsed, attachment=draft_att, thread_id=tid, status="indexed")
+
+        embedder.index_chunks(
+            conn,
+            [
+                ChunkRecord(
+                    chunk_id=tbl_cid,
+                    thread_id=tid,
+                    source_id=quote_sid,
+                    physical_page_num=1,
+                    chunk_type="table_row_group",
+                    token_count=45,
+                    content_text=(
+                        "| Plan | Monthly Fee | Annual Fee |\n"
+                        "| --- | --- | --- |\n"
+                        "| Plan A (Standard) | $1,200.00 | $13,200.00 |\n"
+                        "| Plan B (Enterprise) | $2,850.00 | $31,200.00 |"
+                    ),
+                )
+            ],
+            source_id=quote_sid,
+            thread_id=tid,
+        )
+        embedder.index_chunks(
+            conn,
+            [
+                ChunkRecord(
+                    chunk_id=sec_cid,
+                    thread_id=tid,
+                    source_id=sec_sid,
+                    physical_page_num=1,
+                    chunk_type="prose",
+                    token_count=30,
+                    content_text="SOC-2 Certification ID: SOC2-STR-88412 | Encryption Standard: AES-256.",
+                )
+            ],
+            source_id=sec_sid,
+            thread_id=tid,
+        )
+        embedder.index_chunks(
+            conn,
+            [
+                ChunkRecord(
+                    chunk_id=draft_cid,
+                    thread_id=tid,
+                    source_id=draft_sid,
+                    physical_page_num=1,
+                    chunk_type="prose",
+                    token_count=20,
+                    content_text="Superseded draft quote Plan B fee $9,999.00.",
+                )
+            ],
+            source_id=draft_sid,
+            thread_id=tid,
+        )
+        conn.commit()
+
+        constraints = [
+            ActiveConstraint(
+                constraint_id="c-1",
+                scope="renewal pricing",
+                rule_text="Use Plan B (Enterprise) only and ignore draft_quote.pdf.",
+                source_message_seq=1,
+                excluded_terms=["Plan A", "Standard", "draft_quote.pdf"],
+                preferred_terms=["Plan B", "Enterprise"],
+            )
+        ]
+
+        retriever = HybridRetriever(settings=settings, embedder=embedder)
+
+        fee_res = retriever.retrieve(
+            conn,
+            "What is the monthly fee and annual fee for the selected hosting plan?",
+            thread_id=tid,
+            active_constraints=constraints,
+            top_k=5,
+        )
+        fee_cids = {c.chunk_id for c in fee_res.chunks}
+        assert tbl_cid in fee_cids
+        assert draft_cid not in fee_cids
+
+        sec_res = retriever.retrieve(
+            conn,
+            "What is the SOC-2 certification ID in the security addendum?",
+            thread_id=tid,
+            active_constraints=constraints,
+            top_k=5,
+        )
+        sec_cids = {c.chunk_id for c in sec_res.chunks}
+        assert sec_cid in sec_cids
+        assert draft_cid not in sec_cids
+
+

@@ -10,7 +10,12 @@ import typer
 
 from src.config import get_settings
 from src.db.connection import apply_schema, get_connection
-from src.db.repository import get_thread_sources, ingest_eml_payloads, verify_readback
+from src.db.repository import (
+    get_thread_sources,
+    ingest_eml_payloads,
+    retry_needs_review_pages,
+    verify_readback,
+)
 from src.evaluate import EvalCase, run_benchmark_from_files
 from src.qa.retriever import HybridRetriever
 from src.qa.verifier import QAPipeline
@@ -134,6 +139,38 @@ def cmd_evaluate(
     if out is not None:
         out.write_text(rendered, encoding="utf-8")
     typer.echo(rendered)
+
+
+@app.command("retry-needs-review")
+def cmd_retry_needs_review(
+    source_id: UUID = typer.Argument(..., help="Target source UUID"),
+    pdf_path: Path | None = typer.Option(
+        None,
+        "--pdf-path",
+        exists=True,
+        readable=True,
+        help="Optional PDF path override if raw_bytes_path moved",
+    ),
+    delay_seconds: float = typer.Option(
+        4.0,
+        "--delay-seconds",
+        min=0.0,
+        help="Delay in seconds between Vision LLM API calls",
+    ),
+) -> None:
+    """Retry only page_manifest status='needs_review' pages via Vision LLM and re-index recovered pages."""
+    cfg = get_settings()
+    with get_connection(cfg) as conn:
+        report = retry_needs_review_pages(
+            conn,
+            source_id,
+            pdf_path=pdf_path,
+            delay_seconds=delay_seconds,
+            settings=cfg,
+        )
+        conn.commit()
+
+    typer.echo(report.model_dump_json(indent=2))
 
 
 if __name__ == "__main__":

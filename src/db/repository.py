@@ -5,17 +5,26 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
 import psycopg
+import pymupdf
 from pydantic import BaseModel, Field
 
 from src.config import Settings, get_settings
+from src.extraction.completeness import evaluate_page_completeness
+from src.extraction.extractors.vision_llm import VisionLLMExtractor, VisionLLMUnavailableError
 from src.extraction.page_profiler import PageProfiler
-from src.extraction.router import ExtractionRouter
+from src.extraction.router import (
+    ExtractionCache,
+    ExtractionRouter,
+    RoutedPageResult,
+    auto_deskew_png,
+)
 from src.indexing.chunker import BGEChunker, ChunkRecord
 from src.indexing.embedder import BGEEmbedder
 from src.intake.email_parser import (
@@ -28,6 +37,7 @@ from src.intake.email_parser import (
 from src.intake.malware_scanner import (
     ClamAVScanner,
     MalwareDetectedError,
+    MalwareScanError,
     persist_clean_attachment,
 )
 from src.telemetry import TelemetryLogger
@@ -850,4 +860,220 @@ def ingest_eml_payloads(
         extracted_question_count=q_cnt,
         active_constraint_count=c_cnt,
         ambiguity_count=a_cnt,
+    )
+
+
+class RetryNeedsReviewReport(BaseModel):
+    """Summary of Vision LLM retry pass over status='needs_review' pages."""
+
+    source_id: UUID
+    retried_pages: list[int] = Field(default_factory=list)
+    recovered_pages: list[int] = Field(default_factory=list)
+    still_needs_review: list[int] = Field(default_factory=list)
+    updated_chunks: int = 0
+
+
+def retry_needs_review_pages(
+    conn: psycopg.Connection,
+    source_id: UUID,
+    *,
+    pdf_path: Path | str | None = None,
+    delay_seconds: float = 4.0,
+    settings: Settings | None = None,
+    telemetry: TelemetryLogger | None = None,
+    vision_extractor: VisionLLMExtractor | None = None,
+    commit_per_page: bool = True,
+) -> RetryNeedsReviewReport:
+    """Retry only status='needs_review' pages for source_id via Vision LLM and re-index recovered pages."""
+    cfg = settings or get_settings()
+    cfg.ensure_directories()
+
+    src = conn.execute(
+        """
+        SELECT source_id, thread_id, attachment_filename, raw_bytes_path
+        FROM sources
+        WHERE source_id = %s
+        """,
+        (str(source_id),),
+    ).fetchone()
+    if src is None:
+        raise ValueError(f"Unknown source_id: {source_id}")
+
+    # Fail-closed guard: never open PDF if latest ClamAV receipt was not CLEAN
+    receipt_row = conn.execute(
+        """
+        SELECT verdict FROM scan_receipts
+        WHERE source_id = %s
+        ORDER BY scanned_at DESC
+        LIMIT 1
+        """,
+        (str(source_id),),
+    ).fetchone()
+    if receipt_row is not None and str(receipt_row["verdict"]) != "CLEAN":
+        raise MalwareScanError(
+            f"Refusing to process source {source_id}; latest scan verdict={receipt_row['verdict']}"
+        )
+
+    pending_rows = conn.execute(
+        """
+        SELECT physical_page_num, orientation_angle, selected_tool
+        FROM page_manifest
+        WHERE source_id = %s AND status = 'needs_review'
+        ORDER BY physical_page_num ASC
+        """,
+        (str(source_id),),
+    ).fetchall()
+
+    if not pending_rows:
+        return RetryNeedsReviewReport(source_id=source_id)
+
+    resolved_pdf = Path(pdf_path) if pdf_path is not None else Path(str(src["raw_bytes_path"] or ""))
+    if not resolved_pdf.is_file():
+        raise FileNotFoundError(
+            f"Clean PDF file not found at {resolved_pdf}; provide --pdf-path"
+        )
+
+    tel = telemetry or TelemetryLogger(conn=conn)
+    if tel._conn is None:
+        tel.bind_connection(conn)
+
+    vision_ext = vision_extractor or VisionLLMExtractor(settings=cfg, telemetry=tel)
+    cache = ExtractionCache(cfg.extraction_cache_dir)
+    vlm_fp = vision_ext.cache_fingerprint()
+    chunker = BGEChunker(cfg)
+    embedder = BGEEmbedder(cfg, telemetry=tel)
+
+    thread_id = UUID(str(src["thread_id"])) if src["thread_id"] else None
+    att_name = str(src["attachment_filename"] or "")
+
+    retried_pages: list[int] = []
+    recovered_pages: list[int] = []
+    still_needs_review: list[int] = []
+    updated_chunks = 0
+    made_live_vlm_call = False
+
+    doc = pymupdf.open(resolved_pdf)
+    try:
+        scale = cfg.render_dpi / 72.0
+        matrix = pymupdf.Matrix(scale, scale)
+
+        for row in pending_rows:
+            pnum = int(row["physical_page_num"])
+            retried_pages.append(pnum)
+
+            page_obj = doc.load_page(pnum - 1)
+            raw_png = page_obj.get_pixmap(matrix=matrix, alpha=False).tobytes("png")
+            png_bytes, img_w, img_h, _ = auto_deskew_png(
+                raw_png,
+                hint_orientation=int(row["orientation_angle"] or 0),
+            )
+            png_hash = cache.png_input_hash(png_bytes)
+            vlm_result = cache.get(png_hash, "vision_llm", vlm_fp, pnum)
+
+            if vlm_result is None:
+                if made_live_vlm_call and delay_seconds > 0:
+                    time.sleep(delay_seconds)
+                made_live_vlm_call = True
+                try:
+                    vlm_result = vision_ext.extract_page_png(
+                        png_bytes,
+                        physical_page_num=pnum,
+                        img_width=img_w,
+                        img_height=img_h,
+                        source_id=source_id,
+                    )
+                    cache.put(png_hash, "vision_llm", vlm_fp, vlm_result)
+                except VisionLLMUnavailableError:
+                    if commit_per_page:
+                        conn.commit()
+                    still_needs_review.append(pnum)
+                    continue
+
+            vlm_report = evaluate_page_completeness(vlm_result, png_bytes, cfg)
+            has_content = vlm_report.extracted_chars > 0 or len(vlm_result.tables) > 0
+            if not vlm_report.passed and not has_content:
+                if commit_per_page:
+                    conn.commit()
+                still_needs_review.append(pnum)
+                continue
+
+            new_status = "escalated" if vlm_report.passed else "partially_completed"
+            prev_tool = str(row["selected_tool"] or "").strip()
+            if prev_tool.endswith("->vision_llm") or prev_tool == "vision_llm":
+                selected_tool = prev_tool
+            elif prev_tool:
+                selected_tool = f"{prev_tool}->vision_llm"
+            else:
+                selected_tool = "vision_llm"
+
+            routed = RoutedPageResult(
+                physical_page_num=pnum,
+                selected_tool=selected_tool,
+                escalated_to_vlm=True,
+                status=new_status,
+                completeness=vlm_report,
+                extraction=vlm_result,
+            )
+
+            # Remove only this page's chunks first, persist recovered units/tables + manifest,
+            # then re-chunk and re-embed only this page's new chunks.
+            conn.execute(
+                "DELETE FROM chunks WHERE source_id = %s AND physical_page_num = %s",
+                (str(source_id), pnum),
+            )
+            ExtractionRouter._persist_page_result(conn, source_id, routed)
+
+            page_units = conn.execute(
+                """
+                SELECT unit_id, physical_page_num, unit_type, heading_path, content_text
+                FROM extracted_units
+                WHERE source_id = %s AND physical_page_num = %s
+                ORDER BY unit_id
+                """,
+                (str(source_id), pnum),
+            ).fetchall()
+            page_tables = conn.execute(
+                """
+                SELECT table_id, physical_page_num, table_title, flattened_headers,
+                       rows_json, detected_unit
+                FROM structured_tables
+                WHERE source_id = %s AND physical_page_num = %s
+                ORDER BY table_id
+                """,
+                (str(source_id), pnum),
+            ).fetchall()
+
+            unit_chunks = chunker.chunk_extracted_units(
+                page_units,
+                thread_id=thread_id,
+                source_id=source_id,
+                attachment_filename=att_name,
+            )
+            table_chunks = chunker.chunk_structured_tables(
+                page_tables,
+                thread_id=thread_id,
+                source_id=source_id,
+                attachment_filename=att_name,
+            )
+            page_chunks = [*unit_chunks, *table_chunks]
+            inserted_ids = embedder.index_chunks(
+                conn,
+                page_chunks,
+                source_id=source_id,
+                thread_id=thread_id,
+                replace_existing=False,
+            )
+            updated_chunks += len(inserted_ids)
+            recovered_pages.append(pnum)
+            if commit_per_page:
+                conn.commit()
+    finally:
+        doc.close()
+
+    return RetryNeedsReviewReport(
+        source_id=source_id,
+        retried_pages=retried_pages,
+        recovered_pages=recovered_pages,
+        still_needs_review=still_needs_review,
+        updated_chunks=updated_chunks,
     )

@@ -850,3 +850,67 @@ def test_sparse_financial_table_high_conf_skips_escalation_and_vlm_429_backoff(
     assert len(sleeps) == 1
     assert 5.0 <= sleeps[0] <= 10.0
     assert res.units[0].content_text == "Recovered after 429 backoff"
+
+
+def test_vision_schema_normalizes_list_heading_path_and_nested_bbox_norm() -> None:
+    """Verify mode='before' normalizers handle list heading_path and nested/0-1000/malformed bbox_norm."""
+    raw = {
+        "units": [
+            {
+                "unit_type": "text",
+                "heading_path": ["Section A", "", "  ", "Subsection B"],
+                "content_text": "Revenue rose 12%.",
+                "bbox_norm": [[130, 48, 463, 464]],
+            },
+            {
+                "unit_type": "footnote",
+                "heading_path": None,
+                "content_text": "See note 4.",
+                "bbox_norm": [0.1, 0.8, 0.9, 0.95],
+            },
+            {
+                "unit_type": "text",
+                "heading_path": [],
+                "content_text": "Fallback bbox item.",
+                "bbox_norm": "malformed",
+            },
+        ],
+        "tables": [
+            {
+                "table_title": "Summary",
+                "flattened_headers": ["Item", "Amount"],
+                "rows": [["Total", "$100"]],
+                "bbox_norm": [[50, 200, 950, 700]],
+            },
+            {
+                "table_title": "Bad BBox Table",
+                "flattened_headers": ["Col"],
+                "rows": [["1"]],
+                "bbox_norm": [10, 20],
+            },
+        ],
+        "confidence": 0.94,
+    }
+    parsed = VisionPageSchema.model_validate(raw)
+    assert parsed.units[0].heading_path == "Section A > Subsection B"
+    assert parsed.units[0].bbox_norm == pytest.approx([0.13, 0.048, 0.463, 0.464])
+    assert parsed.units[1].heading_path is None
+    assert parsed.units[1].bbox_norm == pytest.approx([0.1, 0.8, 0.9, 0.95])
+    assert parsed.units[2].heading_path is None
+    assert parsed.units[2].bbox_norm == [0.0, 0.0, 1.0, 1.0]
+    assert parsed.tables[0].bbox_norm == pytest.approx([0.05, 0.2, 0.95, 0.7])
+    assert parsed.tables[1].bbox_norm == [0.0, 0.0, 1.0, 1.0]
+
+    # Verify _to_page_result projects normalized [0, 1] coords accurately to norm_1000 pixel boxes
+    page_res = VisionLLMExtractor._to_page_result(
+        parsed,
+        physical_page_num=1,
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+        img_w=1000,
+        img_h=1000,
+    )
+    assert page_res.units[0].bbox_json is not None
+    assert page_res.units[0].bbox_json.to_image_px(1000, 1000) == (130, 48, 463, 464)
+    assert page_res.tables[0].bbox_json is not None
+    assert page_res.tables[0].bbox_json.to_image_px(1000, 1000) == (50, 200, 950, 700)

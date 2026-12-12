@@ -202,7 +202,16 @@ class ExtractionCache:
             return None
         try:
             loaded = PageExtractionResult.model_validate_json(path.read_text(encoding="utf-8"))
-            return loaded.model_copy(update={"physical_page_num": physical_page_num, "from_cache": True})
+            fresh_units = [u.model_copy(update={"unit_id": uuid4()}) for u in loaded.units]
+            fresh_tables = [t.model_copy(update={"table_id": uuid4()}) for t in loaded.tables]
+            return loaded.model_copy(
+                update={
+                    "physical_page_num": physical_page_num,
+                    "units": fresh_units,
+                    "tables": fresh_tables,
+                    "from_cache": True,
+                }
+            )
         except Exception:
             return None
 
