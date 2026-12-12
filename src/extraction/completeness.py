@@ -85,6 +85,17 @@ def evaluate_page_completeness(
         covered_mask[max(0, y0 - pad) : min(img_h, y1 + pad), max(0, x0 - pad) : min(img_w, x1 + pad)] = True
 
     table_anomalies: list[str] = []
+    # Pre-count total extracted chars across units + tables so order of multiple tables never matters.
+    total_table_chars = sum(
+        sum(len("".join(h.split())) for h in tbl.flattened_headers)
+        + sum(len("".join(c.split())) for row in tbl.rows_json for c in row)
+        for tbl in result.tables
+    )
+    high_conf_with_text = (
+        result.mean_confidence >= 0.90
+        and (extracted_chars + total_table_chars) >= cfg.sparse_text_min_chars
+    )
+
     for idx, tbl in enumerate(result.tables):
         header_chars = sum(len("".join(h.split())) for h in tbl.flattened_headers)
         row_chars = sum(len("".join(c.split())) for row in tbl.rows_json for c in row)
@@ -113,8 +124,11 @@ def evaluate_page_completeness(
         total_cells = tbl.row_count * tbl.col_count
         empty_cells = sum(1 for row in tbl.rows_json for cell in row if not cell.strip())
         if total_cells >= 4 and (empty_cells / total_cells) > cfg.table_empty_cell_max_ratio:
-            tbl.integrity_status = "high_empty_cells"
-            table_anomalies.append(f"table_{idx}:high_empty_cells")
+            # High-confidence financial statements often contain sparse subtotal/spacer rows.
+            # Reserve escalation for completely blank tables or lower-confidence extractions.
+            if empty_cells == total_cells or not high_conf_with_text:
+                tbl.integrity_status = "high_empty_cells"
+                table_anomalies.append(f"table_{idx}:high_empty_cells")
         elif tbl.integrity_status != "valid":
             table_anomalies.append(f"table_{idx}:{tbl.integrity_status}")
 

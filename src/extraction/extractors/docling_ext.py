@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import importlib.metadata
+import io
 import re
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -26,12 +27,54 @@ from src.telemetry import StageTimer, TelemetryLogger
 EXTRACTOR_NAME = "docling"
 EXTRACTOR_VERSION = "docling-rapidocr-cv2-v1"
 
+DoclingMode = Literal["docling_fast", "docling_table"]
+MODE_FAST: DoclingMode = "docling_fast"
+MODE_TABLE: DoclingMode = "docling_table"
+_MODE_VERSIONS: dict[DoclingMode, str] = {
+    "docling_fast": "docling-fast-rapidocr-v1",
+    "docling_table": "docling-table-rapidocr-cv2-v1",
+}
+
 _FOOTNOTE_RE = re.compile(r"^(?:\*+|\[\d+\]|\d+[.)]\s+|note:|source:)", re.IGNORECASE)
 
 
 @lru_cache(maxsize=1)
 def _get_rapidocr() -> RapidOCR:
     return RapidOCR()
+
+
+def _create_docling_converter(*, do_table_structure: bool) -> Any:
+    """Create a Docling DocumentConverter using RapidOCR with configurable TableFormer."""
+    try:
+        from docling.datamodel.base_models import InputFormat
+        from docling.datamodel.pipeline_options import PdfPipelineOptions, RapidOcrOptions
+        from docling.document_converter import DocumentConverter, ImageFormatOption, PdfFormatOption
+    except ImportError:
+        return None
+
+    pipeline_options = PdfPipelineOptions(
+        do_ocr=True,
+        do_table_structure=do_table_structure,
+        ocr_options=RapidOcrOptions(),
+    )
+    return DocumentConverter(
+        format_options={
+            InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options),
+            InputFormat.IMAGE: ImageFormatOption(pipeline_options=pipeline_options),
+        }
+    )
+
+
+@lru_cache(maxsize=1)
+def get_docling_fast_converter() -> Any:
+    """Cached singleton Docling DocumentConverter for prose pages (do_table_structure=False)."""
+    return _create_docling_converter(do_table_structure=False)
+
+
+@lru_cache(maxsize=1)
+def get_docling_table_converter() -> Any:
+    """Cached singleton Docling DocumentConverter for table pages (do_table_structure=True)."""
+    return _create_docling_converter(do_table_structure=True)
 
 
 def _cluster_positions(coords: list[int], gap: int = 12) -> list[int]:
@@ -58,20 +101,26 @@ class DoclingLocalExtractor:
         self.settings = settings or get_settings()
         self.telemetry = telemetry
 
-    def cache_fingerprint(self) -> str:
-        """Return deterministic configuration/library fingerprint for Docling/RapidOCR caching."""
+    def cache_fingerprint(self, mode: DoclingMode = MODE_FAST) -> str:
+        """Return deterministic configuration/library fingerprint distinguishing fast vs table modes."""
         try:
             rapidocr_ver = importlib.metadata.version("rapidocr-onnxruntime")
         except importlib.metadata.PackageNotFoundError:
             rapidocr_ver = "unknown"
+        try:
+            docling_ver = importlib.metadata.version("docling")
+        except importlib.metadata.PackageNotFoundError:
+            docling_ver = "none"
         return compute_config_fingerprint(
             {
-                "extractor": EXTRACTOR_NAME,
-                "extractor_version": EXTRACTOR_VERSION,
+                "extractor": mode,
+                "extractor_version": _MODE_VERSIONS[mode],
+                "do_table_structure": mode == MODE_TABLE,
                 "use_docling_pipeline": self.settings.use_docling_pipeline,
                 "cv2_version": cv2.__version__,
                 "numpy_version": np.__version__,
                 "rapidocr_version": rapidocr_ver,
+                "docling_version": docling_ver,
             }
         )
 
@@ -81,8 +130,10 @@ class DoclingLocalExtractor:
         *,
         physical_page_num: int,
         source_id: Any = None,
+        mode: DoclingMode = MODE_FAST,
     ) -> PageExtractionResult:
-        """Run local CPU OCR, OpenCV table grid reconstruction, and chart/figure region detection."""
+        """Run local CPU OCR (+ table reconstruction when mode=='docling_table') and figure checks."""
+        ext_version = _MODE_VERSIONS[mode]
         timer = StageTimer()
         with timer:
             arr = np.frombuffer(png_bytes, dtype=np.uint8)
@@ -90,12 +141,35 @@ class DoclingLocalExtractor:
             if img is None:
                 return PageExtractionResult(
                     physical_page_num=physical_page_num,
-                    extractor=EXTRACTOR_NAME,
-                    extractor_version=EXTRACTOR_VERSION,
+                    extractor=mode,
+                    extractor_version=ext_version,
                     mean_confidence=0.0,
                 )
 
             img_h, img_w = img.shape[:2]
+
+            # Optional full Docling DocumentConverter singleton path when enabled & installed
+            if self.settings.use_docling_pipeline:
+                docling_res = self._try_docling_converter(
+                    png_bytes=png_bytes,
+                    physical_page_num=physical_page_num,
+                    mode=mode,
+                    ext_version=ext_version,
+                    img_w=img_w,
+                    img_h=img_h,
+                )
+                if docling_res is not None:
+                    if self.telemetry is not None:
+                        self.telemetry.log_call(
+                            stage=f"extract_{mode}",
+                            provider="local",
+                            model=ext_version,
+                            source_id=source_id,
+                            call_count=1,
+                            latency_ms=timer.latency_ms,
+                        )
+                    return docling_res
+
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
             # 1. RapidOCR word/line recognition (with 180-deg fallback if upside down)
@@ -114,8 +188,13 @@ class DoclingLocalExtractor:
                     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
                     ocr_items = flipped_items
 
-            # 2. Detect table grid regions via horizontal/vertical morphological lines
-            tables, table_boxes = self._extract_grid_tables(gray, ocr_items, img_w, img_h)
+            # 2. Only extract table grids in docling_table mode (skip on fast prose pages)
+            if mode == MODE_TABLE:
+                tables, table_boxes = self._extract_grid_tables(
+                    gray, ocr_items, img_w, img_h, extractor_name=mode
+                )
+            else:
+                tables, table_boxes = [], []
 
             # 3. Remaining non-table OCR items -> headings, prose, footnotes
             non_table_items = [
@@ -157,11 +236,11 @@ class DoclingLocalExtractor:
                             height=float(img_h),
                         ),
                         confidence=round(min(1.0, max(0.0, conf)), 4),
-                        extractor=EXTRACTOR_NAME,
+                        extractor=mode,
                     )
                 )
 
-            # 4. Detect large uncovered graphic/chart regions (triggers Stage 3 VLM escalation)
+            # 4. Detect large uncovered graphic/chart regions (triggers Stage 3 escalation)
             chart_units = self._detect_graphic_regions(
                 gray=gray,
                 ocr_items=ocr_items,
@@ -169,6 +248,7 @@ class DoclingLocalExtractor:
                 img_w=img_w,
                 img_h=img_h,
                 heading_path=" > ".join(heading_stack) if heading_stack else None,
+                extractor_name=mode,
             )
             has_figure_or_chart = len(chart_units) > 0
             units.extend(chart_units)
@@ -180,9 +260,9 @@ class DoclingLocalExtractor:
 
         if self.telemetry is not None:
             self.telemetry.log_call(
-                stage="extract_docling",
+                stage=f"extract_{mode}",
                 provider="local",
-                model=EXTRACTOR_VERSION,
+                model=ext_version,
                 source_id=source_id,
                 call_count=1,
                 latency_ms=timer.latency_ms,
@@ -190,12 +270,104 @@ class DoclingLocalExtractor:
 
         return PageExtractionResult(
             physical_page_num=physical_page_num,
-            extractor=EXTRACTOR_NAME,
-            extractor_version=EXTRACTOR_VERSION,
+            extractor=mode,
+            extractor_version=ext_version,
             units=units,
             tables=tables,
             mean_confidence=round(mean_conf, 4),
             has_figure_or_chart=has_figure_or_chart,
+        )
+
+    @staticmethod
+    def _try_docling_converter(
+        *,
+        png_bytes: bytes,
+        physical_page_num: int,
+        mode: DoclingMode,
+        ext_version: str,
+        img_w: int,
+        img_h: int,
+    ) -> PageExtractionResult | None:
+        converter = (
+            get_docling_table_converter()
+            if mode == MODE_TABLE
+            else get_docling_fast_converter()
+        )
+        if converter is None:
+            return None
+        try:
+            from docling.datamodel.base_models import DocumentStream
+        except ImportError:
+            return None
+
+        stream = DocumentStream(name=f"page_{physical_page_num}.png", stream=io.BytesIO(png_bytes))
+        conv_res = converter.convert(stream)
+        dl_doc = conv_res.document
+
+        units: list[ExtractedUnit] = []
+        for item in getattr(dl_doc, "texts", []) or []:
+            txt = str(getattr(item, "text", "") or "").strip()
+            if not txt:
+                continue
+            label = str(getattr(item, "label", "") or "").lower()
+            unit_type = "heading" if "header" in label or "title" in label else "text"
+            if "footnote" in label:
+                unit_type = "footnote"
+            bbox_obj = None
+            prov_list = getattr(item, "prov", None) or []
+            if prov_list and getattr(prov_list[0], "bbox", None) is not None:
+                b = prov_list[0].bbox
+                l, r = float(b.l), float(b.r)
+                t, bot = float(b.t), float(b.b)
+                bbox_obj = BBox(
+                    x0=min(l, r),
+                    y0=min(t, bot),
+                    x1=max(l, r),
+                    y1=max(t, bot),
+                    coord_space="image_px",
+                    width=float(img_w),
+                    height=float(img_h),
+                )
+            units.append(
+                ExtractedUnit(
+                    unit_type=unit_type,  # type: ignore[arg-type]
+                    content_text=txt,
+                    bbox_json=bbox_obj,
+                    confidence=0.90,
+                    extractor=mode,
+                )
+            )
+
+        tables: list[ExtractedTable] = []
+        if mode == MODE_TABLE:
+            for tbl in getattr(dl_doc, "tables", []) or []:
+                df = tbl.export_to_dataframe()
+                headers = [str(c) for c in list(df.columns)]
+                rows = [[str(v) for v in row] for row in df.values.tolist()]
+                tables.append(
+                    ExtractedTable(
+                        flattened_headers=headers,
+                        rows_json=rows,
+                        markdown_text=table_to_markdown(headers, rows),
+                        detected_unit=detect_table_unit(*headers),
+                        row_count=len(rows),
+                        col_count=len(headers),
+                        integrity_status="valid",
+                        confidence=0.90,
+                        extractor=mode,
+                    )
+                )
+
+        if not units and not tables:
+            return None
+        return PageExtractionResult(
+            physical_page_num=physical_page_num,
+            extractor=mode,
+            extractor_version=ext_version,
+            units=units,
+            tables=tables,
+            mean_confidence=0.90,
+            has_figure_or_chart=False,
         )
 
     @staticmethod
@@ -221,6 +393,8 @@ class DoclingLocalExtractor:
         ocr_items: list[tuple[float, float, float, float, str, float]],
         img_w: int,
         img_h: int,
+        *,
+        extractor_name: str = MODE_TABLE,
     ) -> tuple[list[ExtractedTable], list[BBox]]:
         _, binary = cv2.threshold(gray, 200, 255, cv2.THRESH_BINARY_INV)
         h_len = max(25, img_w // 20)
@@ -309,7 +483,7 @@ class DoclingLocalExtractor:
                     integrity_status="valid",
                     bbox_json=tbbox,
                     confidence=round(mean_c, 4),
-                    extractor=EXTRACTOR_NAME,
+                    extractor=extractor_name,
                 )
             )
         return tables, table_boxes
@@ -323,6 +497,7 @@ class DoclingLocalExtractor:
         img_w: int,
         img_h: int,
         heading_path: str | None,
+        extractor_name: str = MODE_FAST,
     ) -> list[ExtractedUnit]:
         """Identify large non-text graphic/chart contours left uncovered by OCR and tables."""
         ink = (gray < 220).astype(np.uint8) * 255
@@ -366,7 +541,7 @@ class DoclingLocalExtractor:
                         height=float(img_h),
                     ),
                     confidence=0.55,
-                    extractor=EXTRACTOR_NAME,
+                    extractor=extractor_name,
                 )
             )
         return charts

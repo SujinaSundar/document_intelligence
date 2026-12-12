@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
+import time
 from typing import Any, Literal
 
 import httpx
@@ -20,13 +22,41 @@ from src.extraction.extractors.base import (
     detect_table_unit,
     table_to_markdown,
 )
+from src.llm_utils import post_gemini_generate_json
 from src.telemetry import StageTimer, TelemetryLogger
 
+logger = logging.getLogger(__name__)
+
 EXTRACTOR_NAME = "vision_llm"
+DEFAULT_RATE_LIMIT_BACKOFF_SEC = 8.0
 
 
 class VisionLLMUnavailableError(RuntimeError):
     """Raised when no Vision LLM provider is configured/reachable or output fails validation."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retry_after_sec: float | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.retry_after_sec = retry_after_sec
+        super().__init__(message)
+
+
+def _parse_retry_after(resp: httpx.Response | None) -> float | None:
+    if resp is None:
+        return None
+    raw = resp.headers.get("retry-after")
+    if not raw:
+        return None
+    try:
+        parsed = float(raw.strip())
+    except ValueError:
+        return None
+    return max(5.0, min(15.0, parsed))
 
 
 class VisionUnitSchema(BaseModel):
@@ -185,10 +215,37 @@ class VisionLLMExtractor:
                     img_w=img_width,
                     img_h=img_height,
                 )
-            except (VisionLLMUnavailableError, ValidationError, httpx.HTTPError, json.JSONDecodeError) as exc:
+            except (VisionLLMUnavailableError, ValidationError, httpx.HTTPError, json.JSONDecodeError, ValueError) as exc:
                 last_error = exc
+                status_code = getattr(exc, "status_code", None)
+                if status_code is None and isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+                    status_code = exc.response.status_code
+                is_rate_limit = status_code == 429 or "HTTP 429" in str(exc)
+
+                logger.warning(
+                    "Vision LLM attempt %d/%d failed via %s/%s: %s",
+                    attempt + 1,
+                    max_attempts,
+                    provider,
+                    model,
+                    exc,
+                )
                 if attempt + 1 >= max_attempts:
                     break
+                if is_rate_limit:
+                    retry_after = getattr(exc, "retry_after_sec", None)
+                    backoff_sec = (
+                        float(retry_after)
+                        if retry_after is not None
+                        else DEFAULT_RATE_LIMIT_BACKOFF_SEC
+                    )
+                    logger.warning(
+                        "Vision LLM rate-limited (HTTP 429) via %s/%s; sleeping %.1fs before retry",
+                        provider,
+                        model,
+                        backoff_sec,
+                    )
+                    time.sleep(backoff_sec)
 
         raise VisionLLMUnavailableError(
             f"Vision LLM extraction failed after {max_attempts} attempt(s) via {provider}/{model}: {last_error}"
@@ -201,53 +258,33 @@ class VisionLLMExtractor:
         model: str,
         compact_hint: bool,
     ) -> tuple[dict[str, Any], int, int, str]:
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            f"?key={self.settings.gemini_api_key}"
-        )
         prompt = self.prompt + (" Keep prose concise so JSON is never truncated." if compact_hint else "")
-        body = {
-            "contents": [
-                {
-                    "parts": [
-                        {"text": prompt},
-                        {
-                            "inline_data": {
-                                "mime_type": "image/png",
-                                "data": base64.b64encode(png_bytes).decode("ascii"),
-                            }
-                        },
-                    ]
+        parts: list[dict[str, Any]] = [
+            {"text": prompt},
+            {
+                "inline_data": {
+                    "mime_type": "image/png",
+                    "data": base64.b64encode(png_bytes).decode("ascii"),
                 }
-            ],
-            "generationConfig": {
-                "temperature": 0.0,
-                "maxOutputTokens": 4096 if not compact_hint else 8192,
-                "responseMimeType": "application/json",
             },
-        }
-        client = self._http_client or httpx.Client(timeout=60.0)
-        close_client = self._http_client is None
+        ]
         try:
-            resp = client.post(url, json=body)
-            if resp.status_code >= 400:
-                raise VisionLLMUnavailableError(f"Gemini HTTP {resp.status_code}: {resp.text[:300]}")
-            data = resp.json()
-        finally:
-            if close_client:
-                client.close()
-
-        candidates = data.get("candidates") or []
-        if not candidates:
-            raise VisionLLMUnavailableError(f"Gemini returned no candidates: {data}")
-        cand = candidates[0]
-        finish_reason = str(cand.get("finishReason") or "STOP")
-        parts = (cand.get("content") or {}).get("parts") or []
-        text = "".join(str(p.get("text", "")) for p in parts).strip()
-        usage = data.get("usageMetadata") or {}
-        in_tok = int(usage.get("promptTokenCount", 0))
-        out_tok = int(usage.get("candidatesTokenCount", 0))
-        return json.loads(text), in_tok, out_tok, finish_reason
+            return post_gemini_generate_json(
+                api_key=self.settings.gemini_api_key,
+                model=model,
+                parts=parts,
+                max_output_tokens=4096 if not compact_hint else 8192,
+                timeout=60.0,
+                http_client=self._http_client,
+            )
+        except httpx.HTTPStatusError as exc:
+            raise VisionLLMUnavailableError(
+                str(exc),
+                status_code=exc.response.status_code if exc.response is not None else None,
+                retry_after_sec=_parse_retry_after(exc.response),
+            ) from exc
+        except ValueError as exc:
+            raise VisionLLMUnavailableError(str(exc)) from exc
 
     def _call_ollama(
         self,
@@ -276,7 +313,11 @@ class VisionLLMExtractor:
         try:
             resp = client.post(url, json=body)
             if resp.status_code >= 400:
-                raise VisionLLMUnavailableError(f"Ollama HTTP {resp.status_code}: {resp.text[:300]}")
+                raise VisionLLMUnavailableError(
+                    f"Ollama HTTP {resp.status_code}: {resp.text[:300]}",
+                    status_code=resp.status_code,
+                    retry_after_sec=_parse_retry_after(resp),
+                )
             data = resp.json()
         finally:
             if close_client:

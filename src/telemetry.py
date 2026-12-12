@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 # Default per-1M-token USD pricing (free-tier / local providers default to $0.00).
 MODEL_PRICING_PER_1M: dict[str, tuple[Decimal, Decimal]] = {
+    "gemini-3.5-flash-lite": (Decimal("0.0"), Decimal("0.0")),
     "gemini-2.5-flash": (Decimal("0.0"), Decimal("0.0")),
     "qwen2.5vl:7b": (Decimal("0.0"), Decimal("0.0")),
     "BAAI/bge-base-en-v1.5": (Decimal("0.0"), Decimal("0.0")),

@@ -547,3 +547,306 @@ def test_extractor_specific_cache_keys_and_completeness_recheck(tmp_path: Path) 
     assert res_strict.pages[1].extraction.from_cache is True
     assert res_strict.pages[1].status == "partially_completed"
     assert "low_confidence" in res_strict.pages[1].completeness.reasons
+
+
+def test_docling_fast_vs_docling_table_routing_singletons_and_escalation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify has_table_signals routing, singleton converter reuse, cache keys, and fast->table escalation."""
+    from src.extraction.extractors import docling_ext
+    from src.extraction.page_profiler import PageProfile
+
+    # 1. Verify two separate cached singleton DocumentConverter instances (do_table_structure=False vs True)
+    docling_ext.get_docling_fast_converter.cache_clear()
+    docling_ext.get_docling_table_converter.cache_clear()
+    created_calls: list[bool] = []
+
+    def _fake_create_converter(*, do_table_structure: bool) -> dict[str, object]:
+        created_calls.append(do_table_structure)
+        return {"do_table_structure": do_table_structure, "instance_id": len(created_calls)}
+
+    monkeypatch.setattr(docling_ext, "_create_docling_converter", _fake_create_converter)
+    try:
+        fast_a = docling_ext.get_docling_fast_converter()
+        fast_b = docling_ext.get_docling_fast_converter()
+        table_a = docling_ext.get_docling_table_converter()
+        table_b = docling_ext.get_docling_table_converter()
+        assert fast_a is fast_b
+        assert table_a is table_b
+        assert fast_a is not table_a
+        assert fast_a["do_table_structure"] is False
+        assert table_a["do_table_structure"] is True
+        assert created_calls == [False, True]
+    finally:
+        docling_ext.get_docling_fast_converter.cache_clear()
+        docling_ext.get_docling_table_converter.cache_clear()
+
+    # 2. Verify cache fingerprints distinguish docling_fast vs docling_table
+    settings = Settings(
+        local_only=True,
+        data_dir=tmp_path,
+        raw_attachments_dir=tmp_path / "raw",
+        quarantine_dir=tmp_path / "quarantine",
+        extraction_cache_dir=tmp_path / "cache",
+    )
+    ext = DoclingLocalExtractor(settings=settings)
+    assert ext.cache_fingerprint("docling_fast") != ext.cache_fingerprint("docling_table")
+
+    # 3. Build scanned prose page + scanned grid-table page -> profiler + router must pick fast vs table
+    doc = pymupdf.open()
+    font = _load_large_font(28)
+    small_font = _load_large_font(22)
+
+    p_prose = doc.new_page(width=612, height=792)
+    prose_img = Image.new("RGB", (1200, 1500), "white")
+    dp = ImageDraw.Draw(prose_img)
+    dp.text((90, 120), "MEMORANDUM ON SUPPLIER SLA", fill="black", font=font)
+    dp.text((90, 220), "All shipments arriving after Friday require dock signoff.", fill="black", font=small_font)
+    dp.text((90, 290), "Contact warehouse dispatch before noon for rescheduling.", fill="black", font=small_font)
+    buf_p = io.BytesIO()
+    prose_img.save(buf_p, format="PNG")
+    p_prose.insert_image(pymupdf.Rect(30, 30, 582, 762), stream=buf_p.getvalue())
+
+    p_tbl = doc.new_page(width=612, height=792)
+    tbl_img = Image.new("RGB", (1200, 1500), "white")
+    dt = ImageDraw.Draw(tbl_img)
+    dt.text((80, 70), "FREIGHT TARIFF MATRIX", fill="black", font=font)
+    gx = [80, 480, 820, 1120]
+    gy = [180, 260, 340, 420]
+    for y in gy:
+        dt.line([(gx[0], y), (gx[-1], y)], fill="black", width=4)
+    for x in gx:
+        dt.line([(x, gy[0]), (x, gy[-1])], fill="black", width=4)
+    rows = [
+        ["Zone", "Mode", "Cost"],
+        ["East", "Ground", "$95"],
+        ["West", "Air", "$240"],
+    ]
+    for r_i, r_vals in enumerate(rows):
+        for c_i, val in enumerate(r_vals):
+            dt.text((gx[c_i] + 24, gy[r_i] + 24), val, fill="black", font=small_font)
+    buf_t = io.BytesIO()
+    tbl_img.save(buf_t, format="PNG")
+    p_tbl.insert_image(pymupdf.Rect(30, 30, 582, 762), stream=buf_t.getvalue())
+    pdf_bytes = doc.tobytes()
+
+    profiler = PageProfiler(settings=settings)
+    doc_profile = profiler.profile_pdf_bytes(pdf_bytes)
+    assert doc_profile.pages[0].has_table_signals is False
+    assert doc_profile.pages[1].has_table_signals is True
+
+    router = ExtractionRouter(settings=settings)
+    routed = router.extract_pdf_bytes(pdf_bytes, profiles=doc_profile.pages)
+    assert routed.pages[0].selected_tool == "docling_fast"
+    assert routed.pages[0].extraction.tables == []
+    assert routed.pages[1].selected_tool == "docling_table"
+    assert len(routed.pages[1].extraction.tables) >= 1
+
+    # 4. Verify completeness-driven escalation docling_fast -> docling_table without unnecessary VLM
+    class _MockDoclingStub:
+        def cache_fingerprint(self, mode: str = "docling_fast") -> str:
+            return f"stub-{mode}"
+
+        def extract_page_png(
+            self, png_bytes: bytes, *, physical_page_num: int, source_id=None, mode: str = "docling_fast"
+        ) -> PageExtractionResult:
+            if mode == "docling_fast":
+                # Simulate missed table cells / low confidence on initial fast pass
+                return PageExtractionResult(
+                    physical_page_num=physical_page_num,
+                    extractor="docling_fast",
+                    extractor_version="stub-fast",
+                    units=[
+                        ExtractedUnit(
+                            unit_type="text",
+                            content_text="FREIGHT TARIFF MATRIX",
+                            bbox_json=BBox(x0=20, y0=20, x1=150, y1=50, coord_space="image_px", width=400, height=400),
+                            confidence=0.65,
+                            extractor="docling_fast",
+                        )
+                    ],
+                    tables=[],
+                    mean_confidence=0.65,
+                )
+            return PageExtractionResult(
+                physical_page_num=physical_page_num,
+                extractor="docling_table",
+                extractor_version="stub-table",
+                units=[],
+                tables=[
+                    ExtractedTable(
+                        flattened_headers=["Zone", "Cost"],
+                        rows_json=[["East", "$95"], ["West", "$240"]],
+                        row_count=2,
+                        col_count=2,
+                        bbox_json=BBox(x0=10, y0=10, x1=390, y1=390, coord_space="image_px", width=400, height=400),
+                        confidence=0.95,
+                        extractor="docling_table",
+                    )
+                ],
+                mean_confidence=0.95,
+            )
+
+    esc_settings = Settings(
+        local_only=True,
+        ollama_base_url="http://127.0.0.1:39991",
+        data_dir=tmp_path,
+        raw_attachments_dir=tmp_path / "raw",
+        quarantine_dir=tmp_path / "quarantine",
+        extraction_cache_dir=tmp_path / "cache_esc",
+    )
+    esc_router = ExtractionRouter(
+        settings=esc_settings,
+        docling_extractor=_MockDoclingStub(),  # type: ignore[arg-type]
+    )
+    single_scan_doc = pymupdf.open()
+    single_scan_doc.new_page(width=612, height=792).insert_image(pymupdf.Rect(30, 30, 582, 762), stream=buf_t.getvalue())
+    forced_non_table_profile = [
+        PageProfile(
+            physical_page_num=1,
+            page_type="scanned",
+            native_text_chars=0,
+            vector_drawing_count=0,
+            embedded_image_area_ratio=0.85,
+            text_column_count=0,
+            orientation_angle=0,
+            mixed_native_image=False,
+            has_table_signals=False,
+        )
+    ]
+    esc_out = esc_router.extract_pdf_bytes(single_scan_doc.tobytes(), profiles=forced_non_table_profile)
+    assert esc_out.pages[0].selected_tool == "docling_fast->docling_table"
+    assert esc_out.pages[0].escalated_to_vlm is False
+    assert esc_out.pages[0].status == "completed"
+    assert len(esc_out.pages[0].extraction.tables) == 1
+
+
+def test_sparse_financial_table_high_conf_skips_escalation_and_vlm_429_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """High-conf pages with sparse financial tables must not escalate; Vision HTTP 429 must backoff."""
+    # 1. Sparse financial table on a high-confidence (conf >= 0.90) page with extracted text
+    img = Image.new("RGB", (400, 400), "white")
+    draw = ImageDraw.Draw(img)
+    for y in range(40, 260, 40):
+        draw.rectangle([40, y, 360, y + 8], fill="black")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    sparse_fin_res = PageExtractionResult(
+        physical_page_num=1,
+        extractor="pymupdf",
+        extractor_version="pymupdf-test",
+        units=[
+            ExtractedUnit(
+                unit_type="heading",
+                content_text="Statement of Financial Position",
+                bbox_json=BBox(x0=30, y0=20, x1=370, y1=120, coord_space="image_px", width=400, height=400),
+                confidence=0.96,
+                extractor="pymupdf",
+            )
+        ],
+        tables=[
+            ExtractedTable(
+                flattened_headers=["Line Item", "2024-25", "2023-24"],
+                rows_json=[
+                    ["Operating expenditure", "", ""],
+                    ["Staff costs", "$120.0m", "$115.0m"],
+                    ["Subtotal", "", ""],
+                ],
+                row_count=3,
+                col_count=3,
+                bbox_json=BBox(x0=30, y0=120, x1=370, y1=360, coord_space="image_px", width=400, height=400),
+                confidence=0.96,
+                extractor="pymupdf",
+            )
+        ],
+        mean_confidence=0.96,
+    )
+    rep_sparse_fin = evaluate_page_completeness(sparse_fin_res, png_bytes)
+    assert rep_sparse_fin.needs_escalation is False
+    assert rep_sparse_fin.passed is True
+    assert "table_anomaly" not in rep_sparse_fin.reasons
+
+    # Same high-conf page with an explicit chart region must STILL escalate
+    sparse_fin_with_chart = sparse_fin_res.model_copy(
+        update={
+            "has_figure_or_chart": True,
+            "units": [
+                *sparse_fin_res.units,
+                ExtractedUnit(
+                    unit_type="chart",
+                    content_text="[Uncovered chart region]",
+                    bbox_json=BBox(x0=30, y0=260, x1=370, y1=380, coord_space="image_px", width=400, height=400),
+                    confidence=0.95,
+                    extractor="pymupdf",
+                ),
+            ],
+        }
+    )
+    rep_chart = evaluate_page_completeness(sparse_fin_with_chart, png_bytes)
+    assert rep_chart.needs_escalation is True
+    assert "figure_or_chart_region" in rep_chart.reasons
+
+    # 2. HTTP 429 on VisionLLMExtractor sleeps 5-10s (or Retry-After) before single retry
+    from src.extraction.extractors import vision_llm
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(vision_llm.time, "sleep", lambda sec: sleeps.append(float(sec)))
+
+    attempts = {"count": 0}
+
+    def _gemini_429_then_ok(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return httpx.Response(429, json={"error": {"code": 429, "message": "Rate limit"}})
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "units": [
+                                                {
+                                                    "unit_type": "text",
+                                                    "content_text": "Recovered after 429 backoff",
+                                                    "bbox_norm": [50, 50, 900, 300],
+                                                }
+                                            ],
+                                            "tables": [],
+                                            "confidence": 0.94,
+                                        }
+                                    )
+                                }
+                            ]
+                        },
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 200, "candidatesTokenCount": 40},
+            },
+        )
+
+    settings = Settings(
+        local_only=False,
+        gemini_api_key="fake-key",
+        gemini_model="gemini-3.5-flash-lite",
+        data_dir=tmp_path,
+        raw_attachments_dir=tmp_path / "raw",
+        quarantine_dir=tmp_path / "quarantine",
+        extraction_cache_dir=tmp_path / "cache",
+    )
+    ext = VisionLLMExtractor(
+        settings=settings,
+        http_client=httpx.Client(transport=httpx.MockTransport(_gemini_429_then_ok)),
+    )
+    res = ext.extract_page_png(png_bytes, physical_page_num=1, img_width=400, img_height=400)
+    assert attempts["count"] == 2
+    assert len(sleeps) == 1
+    assert 5.0 <= sleeps[0] <= 10.0
+    assert res.units[0].content_text == "Recovered after 429 backoff"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -21,12 +22,14 @@ from src.config import Settings, get_settings
 from src.extraction.completeness import CompletenessReport, evaluate_page_completeness
 from src.extraction.extractors.azure_layout import AzureLayoutExtractor, AzureQuotaOrOutageError
 from src.extraction.extractors.base import BBox, ExtractedUnit, PageExtractionResult
-from src.extraction.extractors.docling_ext import DoclingLocalExtractor
+from src.extraction.extractors.docling_ext import DoclingLocalExtractor, DoclingMode, MODE_FAST, MODE_TABLE
 from src.extraction.extractors.pymupdf_ext import PyMuPDFExtractor
 from src.extraction.extractors.vision_llm import VisionLLMExtractor, VisionLLMUnavailableError
 from src.extraction.page_profiler import PageProfile, PageProfiler
 from src.intake.malware_scanner import MalwareScanError, ScanReceipt
 from src.telemetry import StageTimer, TelemetryLogger
+
+logger = logging.getLogger(__name__)
 
 
 class RoutedPageResult(BaseModel):
@@ -251,6 +254,8 @@ class ExtractionRouter:
             raise MalwareScanError(
                 f"Refusing extraction; ClamAV verdict is {scan_receipt.verdict}"
             )
+        if conn is not None and self.telemetry is not None and self.telemetry._conn is None:
+            self.telemetry.bind_connection(conn)
 
         # Stage 1: Read profiles from DB or profile now
         page_profiles = self._resolve_profiles(
@@ -330,7 +335,8 @@ class ExtractionRouter:
                 """
                 SELECT physical_page_num, page_type, native_text_chars,
                        vector_drawing_count, embedded_image_area_ratio,
-                       text_column_count, orientation_angle, mixed_native_image, status
+                       text_column_count, orientation_angle, mixed_native_image,
+                       has_table_signals, status
                 FROM page_manifest
                 WHERE source_id = %s
                 ORDER BY physical_page_num
@@ -380,6 +386,48 @@ class ExtractionRouter:
                 extraction=primary_result,
             )
 
+        active_result = primary_result
+        active_report = report
+        tool_chain = primary_result.extractor
+
+        # If Stage 2 used docling_fast and completeness flagged uncovered ink or low confidence,
+        # escalate to docling_table before invoking Vision LLM.
+        if MODE_FAST in primary_result.extractor:
+            if profile.page_type == "hybrid" or profile.mixed_native_image:
+                table_result = self._extract_hybrid_page(
+                    page_obj=page_obj,
+                    pdf_sha256=pdf_sha256,
+                    physical_page_num=pnum,
+                    png_bytes=png_bytes,
+                    png_hash=png_hash,
+                    img_w=img_w,
+                    img_h=img_h,
+                    source_id=source_id,
+                    has_table_signals=True,
+                    allow_azure=False,
+                )
+            else:
+                table_result = self._extract_docling_cached(
+                    png_bytes=png_bytes,
+                    png_hash=png_hash,
+                    physical_page_num=pnum,
+                    source_id=source_id,
+                    mode=MODE_TABLE,
+                )
+            table_report = evaluate_page_completeness(table_result, png_bytes, self.settings)
+            tool_chain = f"{primary_result.extractor}->{MODE_TABLE}"
+            if not table_report.needs_escalation:
+                return RoutedPageResult(
+                    physical_page_num=pnum,
+                    selected_tool=tool_chain,
+                    escalated_to_vlm=False,
+                    status="completed",
+                    completeness=table_report,
+                    extraction=table_result,
+                )
+            active_result = table_result
+            active_report = table_report
+
         # Escalate to Vision LLM (cache keyed by rendered PNG SHA-256 + model/prompt/schema fingerprint)
         vlm_fp = self.vision_ext.cache_fingerprint()
         cached_vlm = self.cache.get(png_hash, "vision_llm", vlm_fp, pnum)
@@ -398,13 +446,19 @@ class ExtractionRouter:
                 self.cache.put(png_hash, "vision_llm", vlm_fp, vlm_result)
             except VisionLLMUnavailableError as exc:
                 vlm_error = str(exc)
+                logger.warning(
+                    "Vision LLM escalation unavailable for source=%s page=%s: %s",
+                    source_id,
+                    pnum,
+                    vlm_error,
+                )
 
         if vlm_result is not None:
             vlm_report = evaluate_page_completeness(vlm_result, png_bytes, self.settings)
             status = "escalated" if vlm_report.passed else "partially_completed"
             return RoutedPageResult(
                 physical_page_num=pnum,
-                selected_tool=f"{primary_result.extractor}->vision_llm",
+                selected_tool=f"{tool_chain}->vision_llm",
                 escalated_to_vlm=True,
                 status=status,
                 completeness=vlm_report,
@@ -412,17 +466,17 @@ class ExtractionRouter:
             )
 
         # Zero silent drops: if VLM unavailable, record explicit partial/needs_review/failed status
-        has_any_content = report.extracted_chars > 0 or len(primary_result.tables) > 0
+        has_any_content = active_report.extracted_chars > 0 or len(active_result.tables) > 0
         fallback_status = "needs_review" if has_any_content else "failed"
         if vlm_error:
-            primary_result.raw_metadata["vlm_escalation_error"] = vlm_error
+            active_result.raw_metadata["vlm_escalation_error"] = vlm_error
         return RoutedPageResult(
             physical_page_num=pnum,
-            selected_tool=primary_result.extractor,
+            selected_tool=tool_chain,
             escalated_to_vlm=True,
             status=fallback_status,
-            completeness=report,
-            extraction=primary_result,
+            completeness=active_report,
+            extraction=active_result,
         )
 
     def _run_stage2_primary(
@@ -463,6 +517,7 @@ class ExtractionRouter:
                 img_w=img_w,
                 img_h=img_h,
                 source_id=source_id,
+                has_table_signals=profile.has_table_signals,
             )
 
         # Scanned, vector_outlined, rotated, or high-grid tabular page -> Azure Layout or Docling fallback
@@ -473,6 +528,7 @@ class ExtractionRouter:
             img_w=img_w,
             img_h=img_h,
             source_id=source_id,
+            has_table_signals=profile.has_table_signals,
         )
 
     def _extract_pymupdf_cached(
@@ -493,6 +549,28 @@ class ExtractionRouter:
         self.cache.put(input_hash, "pymupdf", fp, res)
         return res
 
+    def _extract_docling_cached(
+        self,
+        *,
+        png_bytes: bytes,
+        png_hash: str,
+        physical_page_num: int,
+        source_id: UUID | None,
+        mode: DoclingMode,
+    ) -> PageExtractionResult:
+        doc_fp = self.docling_ext.cache_fingerprint(mode=mode)
+        cached_doc = self.cache.get(png_hash, mode, doc_fp, physical_page_num)
+        if cached_doc is not None:
+            return cached_doc
+        res = self.docling_ext.extract_page_png(
+            png_bytes,
+            physical_page_num=physical_page_num,
+            source_id=source_id,
+            mode=mode,
+        )
+        self.cache.put(png_hash, mode, doc_fp, res)
+        return res
+
     def _extract_layout_with_fallback(
         self,
         *,
@@ -502,8 +580,10 @@ class ExtractionRouter:
         img_w: int,
         img_h: int,
         source_id: UUID | None,
+        has_table_signals: bool = False,
+        allow_azure: bool = True,
     ) -> PageExtractionResult:
-        if self.azure_ext.is_configured():
+        if allow_azure and self.azure_ext.is_configured():
             az_fp = self.azure_ext.cache_fingerprint()
             cached_az = self.cache.get(png_hash, "azure_layout", az_fp, physical_page_num)
             if cached_az is not None:
@@ -521,17 +601,14 @@ class ExtractionRouter:
             except AzureQuotaOrOutageError:
                 pass
 
-        doc_fp = self.docling_ext.cache_fingerprint()
-        cached_doc = self.cache.get(png_hash, "docling", doc_fp, physical_page_num)
-        if cached_doc is not None:
-            return cached_doc
-        res = self.docling_ext.extract_page_png(
-            png_bytes,
+        mode: DoclingMode = MODE_TABLE if has_table_signals else MODE_FAST
+        return self._extract_docling_cached(
+            png_bytes=png_bytes,
+            png_hash=png_hash,
             physical_page_num=physical_page_num,
             source_id=source_id,
+            mode=mode,
         )
-        self.cache.put(png_hash, "docling", doc_fp, res)
-        return res
 
     def _extract_hybrid_page(
         self,
@@ -544,6 +621,8 @@ class ExtractionRouter:
         img_w: int,
         img_h: int,
         source_id: UUID | None,
+        has_table_signals: bool = False,
+        allow_azure: bool = True,
     ) -> PageExtractionResult:
         """Extract native PyMuPDF content AND OCR embedded image regions for hybrid pages."""
         native_res = self._extract_pymupdf_cached(
@@ -559,6 +638,8 @@ class ExtractionRouter:
             img_w=img_w,
             img_h=img_h,
             source_id=source_id,
+            has_table_signals=has_table_signals,
+            allow_azure=allow_azure,
         )
 
         # Keep crisp native units (excluding '[Embedded image region]' placeholders) + non-overlapping OCR units

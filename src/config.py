@@ -57,7 +57,7 @@ class Settings(BaseSettings):
 
     # AI providers
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     azure_doc_intel_endpoint: str = ""
     azure_doc_intel_key: str = ""
     ollama_base_url: str = "http://localhost:11434"

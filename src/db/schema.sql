@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS page_manifest (
     text_column_count INT NOT NULL DEFAULT 0 CHECK (text_column_count >= 0),
     orientation_angle INT NOT NULL DEFAULT 0 CHECK (orientation_angle IN (0, 90, 180, 270)),
     mixed_native_image BOOLEAN NOT NULL DEFAULT FALSE,
+    has_table_signals BOOLEAN NOT NULL DEFAULT FALSE,
     selected_tool TEXT,
     escalated_to_vlm BOOLEAN NOT NULL DEFAULT FALSE,
     ink_coverage_ratio DOUBLE PRECISION,
@@ -121,6 +122,8 @@ CREATE TABLE IF NOT EXISTS page_manifest (
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'partially_completed', 'escalated', 'failed', 'needs_review')),
     PRIMARY KEY (source_id, physical_page_num)
 );
+
+ALTER TABLE page_manifest ADD COLUMN IF NOT EXISTS has_table_signals BOOLEAN NOT NULL DEFAULT FALSE;
 
 -- 6. Extracted granular document units
 CREATE TABLE IF NOT EXISTS extracted_units (

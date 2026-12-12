@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from decimal import Decimal
 from typing import Any, Callable, Literal
@@ -13,6 +14,7 @@ import psycopg
 from pydantic import BaseModel, Field, ValidationError
 
 from src.config import Settings, get_settings
+from src.llm_utils import post_gemini_generate_json
 from src.qa.calculator import (
     CalculationError,
     CalculationPlan,
@@ -22,6 +24,8 @@ from src.qa.calculator import (
 from src.qa.retriever import HybridRetriever, RetrievalResult
 from src.qa.thread_resolver import ThreadResolution, ThreadResolver
 from src.telemetry import StageTimer, TelemetryLogger
+
+logger = logging.getLogger(__name__)
 
 
 class ReportedValue(BaseModel):
@@ -703,44 +707,27 @@ class QAPipeline:
                     raise ValueError(f"Truncated QA output: {finish_reason}")
 
                 return CandidateAnswer.model_validate(raw_json)
-            except (httpx.HTTPError, json.JSONDecodeError, ValidationError, ValueError):
+            except (httpx.HTTPError, json.JSONDecodeError, ValidationError, ValueError) as exc:
+                logger.warning(
+                    "qa_synthesis attempt %d/%d failed via %s/%s: %s",
+                    attempt + 1,
+                    max_attempts,
+                    provider,
+                    model,
+                    exc,
+                )
                 if attempt + 1 >= max_attempts:
                     return None
         return None
 
     def _call_gemini(self, prompt_text: str, *, model: str) -> tuple[dict[str, Any], int, int, str]:
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            f"?key={self.settings.gemini_api_key}"
-        )
-        body = {
-            "contents": [{"parts": [{"text": prompt_text}]}],
-            "generationConfig": {
-                "temperature": 0.0,
-                "maxOutputTokens": 4096,
-                "responseMimeType": "application/json",
-            },
-        }
-        client = self._http_client or httpx.Client(timeout=45.0)
-        close_client = self._http_client is None
-        try:
-            resp = client.post(url, json=body)
-            resp.raise_for_status()
-            data = resp.json()
-        finally:
-            if close_client:
-                client.close()
-
-        cand = (data.get("candidates") or [{}])[0]
-        finish_reason = str(cand.get("finishReason") or "STOP")
-        parts = (cand.get("content") or {}).get("parts") or []
-        text = "".join(str(p.get("text", "")) for p in parts).strip()
-        usage = data.get("usageMetadata") or {}
-        return (
-            json.loads(text),
-            int(usage.get("promptTokenCount", 0)),
-            int(usage.get("candidatesTokenCount", 0)),
-            finish_reason,
+        return post_gemini_generate_json(
+            api_key=self.settings.gemini_api_key,
+            model=model,
+            parts=[{"text": prompt_text}],
+            max_output_tokens=4096,
+            timeout=45.0,
+            http_client=self._http_client,
         )
 
     def _call_ollama(self, prompt_text: str, *, model: str) -> tuple[dict[str, Any], int, int, str]:

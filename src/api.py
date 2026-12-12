@@ -212,6 +212,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                            pm.page_type, pm.native_text_chars, pm.vector_drawing_count,
                            pm.embedded_image_area_ratio, pm.text_column_count,
                            pm.orientation_angle, pm.mixed_native_image,
+                           pm.has_table_signals,
                            pm.selected_tool, pm.escalated_to_vlm,
                            pm.ink_coverage_ratio, pm.extracted_bbox_coverage,
                            pm.confidence, pm.status
