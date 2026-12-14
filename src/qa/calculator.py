@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from decimal import Decimal, DivisionByZero, InvalidOperation, ROUND_HALF_UP
 from typing import Literal
 from uuid import UUID
@@ -112,6 +113,44 @@ _ALLOWED_NODES = (
     ast.USub,
 )
 
+_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+_UNIT_SUFFIX_RE = re.compile(r"(?<=[\d)])\s*(?:£m|\$m|€m|m\b|%)", re.IGNORECASE)
+
+
+def _sanitize_expression(
+    expression: str,
+    operands: list[CalculationOperand],
+) -> tuple[str, dict[str, tuple[Decimal, str | None]], dict[str, str]]:
+    """Sanitize equations, thousands separators, inline currency/units, and operand names for AST eval."""
+    expr = expression.strip()
+    if "=" in expr and not any(op in expr for op in ("==", "!=", "<=", ">=")):
+        expr = expr.split("=", 1)[0].strip()
+
+    env: dict[str, tuple[Decimal, str | None]] = {}
+    reported_operands: dict[str, str] = {}
+    non_ident_renames: list[tuple[str, str]] = []
+
+    for op in operands:
+        norm_u = normalize_unit(op.unit)
+        reported_operands[op.name] = op.raw_text
+        if op.name.isidentifier():
+            safe_name = op.name
+        else:
+            safe_name = re.sub(r"[^A-Za-z0-9_]+", "_", op.name.strip()).strip("_")
+            if not safe_name or not safe_name.isidentifier():
+                raise UnsafeCalculationError(f"Invalid operand identifier: {op.name!r}")
+            non_ident_renames.append((op.name, safe_name))
+        env[safe_name] = (op.reported_value, norm_u)
+
+    if non_ident_renames:
+        for orig_name, safe_name in sorted(non_ident_renames, key=lambda p: len(p[0]), reverse=True):
+            expr = re.sub(rf"(?<!\w){re.escape(orig_name)}(?!\w)", safe_name, expr)
+
+    expr = re.sub(r"[£$€]", "", expr)
+    expr = _UNIT_SUFFIX_RE.sub("", expr)
+    expr = _THOUSANDS_COMMA_RE.sub("", expr).strip()
+    return expr, env, reported_operands
+
 
 def _eval_ast_node(
     node: ast.AST,
@@ -186,8 +225,12 @@ def execute_calculation_plan(plan: CalculationPlan) -> CalculationResult:
     if not plan.expression.strip():
         raise CalculationError("Calculation expression cannot be empty")
 
+    sanitized_expr, env, reported_operands = _sanitize_expression(plan.expression, plan.operands)
+    if not sanitized_expr:
+        raise CalculationError("Calculation expression cannot be empty")
+
     try:
-        tree = ast.parse(plan.expression.strip(), mode="eval")
+        tree = ast.parse(sanitized_expr, mode="eval")
     except SyntaxError as exc:
         raise UnsafeCalculationError(f"Invalid arithmetic syntax: {exc}") from exc
 
@@ -197,15 +240,6 @@ def execute_calculation_plan(plan: CalculationPlan) -> CalculationResult:
             raise UnsafeCalculationError(
                 f"Disallowed expression construct: {type(subnode).__name__}"
             )
-
-    env: dict[str, tuple[Decimal, str | None]] = {}
-    reported_operands: dict[str, str] = {}
-    for op in plan.operands:
-        if not op.name.isidentifier():
-            raise UnsafeCalculationError(f"Invalid operand identifier: {op.name!r}")
-        norm_u = normalize_unit(op.unit)
-        env[op.name] = (op.reported_value, norm_u)
-        reported_operands[op.name] = op.raw_text
 
     try:
         result_dec, result_unit = _eval_ast_node(tree, env)

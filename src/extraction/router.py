@@ -384,7 +384,7 @@ class ExtractionRouter:
         )
 
         # Stage 3: Completeness evaluation (always runs freshly, outside cache)
-        report = evaluate_page_completeness(primary_result, png_bytes, self.settings)
+        report = evaluate_page_completeness(primary_result, png_bytes, self.settings, profile=profile)
         if not report.needs_escalation:
             return RoutedPageResult(
                 physical_page_num=pnum,
@@ -423,7 +423,7 @@ class ExtractionRouter:
                     source_id=source_id,
                     mode=MODE_TABLE,
                 )
-            table_report = evaluate_page_completeness(table_result, png_bytes, self.settings)
+            table_report = evaluate_page_completeness(table_result, png_bytes, self.settings, profile=profile)
             tool_chain = f"{primary_result.extractor}->{MODE_TABLE}"
             if not table_report.needs_escalation:
                 return RoutedPageResult(
@@ -463,7 +463,7 @@ class ExtractionRouter:
                 )
 
         if vlm_result is not None:
-            vlm_report = evaluate_page_completeness(vlm_result, png_bytes, self.settings)
+            vlm_report = evaluate_page_completeness(vlm_result, png_bytes, self.settings, profile=profile)
             status = "escalated" if vlm_report.passed else "partially_completed"
             return RoutedPageResult(
                 physical_page_num=pnum,

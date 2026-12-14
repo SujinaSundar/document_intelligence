@@ -157,8 +157,18 @@ def cmd_retry_needs_review(
         min=0.0,
         help="Delay in seconds between Vision LLM API calls",
     ),
+    recheck_anomalies: bool = typer.Option(
+        False,
+        "--recheck-anomalies",
+        help="Scan already-extracted pages for chart/degenerate-table anomalies and escalate them to Vision LLM",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Report flagged physical_page_num list and anomaly reasons without modifying DB or calling Vision LLM",
+    ),
 ) -> None:
-    """Retry only page_manifest status='needs_review' pages via Vision LLM and re-index recovered pages."""
+    """Retry status='needs_review' pages (or --recheck-anomalies) via Vision LLM and re-index recovered pages."""
     cfg = get_settings()
     with get_connection(cfg) as conn:
         report = retry_needs_review_pages(
@@ -166,9 +176,12 @@ def cmd_retry_needs_review(
             source_id,
             pdf_path=pdf_path,
             delay_seconds=delay_seconds,
+            recheck_anomalies=recheck_anomalies,
+            dry_run=dry_run,
             settings=cfg,
         )
-        conn.commit()
+        if not dry_run:
+            conn.commit()
 
     typer.echo(report.model_dump_json(indent=2))
 

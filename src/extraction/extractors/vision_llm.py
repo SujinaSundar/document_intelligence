@@ -138,7 +138,10 @@ _VISION_PROMPT = (
     "'content_text': str, 'bbox_norm': [x0,y0,x1,y1]}], "
     "'tables': [{'table_title': str|null, 'flattened_headers': [str], 'rows': [[str]], "
     "'detected_unit': str|null, 'bbox_norm': [x0,y0,x1,y1]}], 'confidence': float}. "
-    "Coordinates in bbox_norm are 0..1000. Preserve exact numbers, currency signs, and chart labels."
+    "Coordinates in bbox_norm are 0..1000. Preserve exact numbers, currency signs, and chart labels. "
+    "For any embedded chart, bar/line plot, or figure with plotted data, ALSO extract its values into 'tables' "
+    "as a structured (category / x_axis, series_name, value) table with headers like ['category', 'series_name', 'value'] "
+    "(or ['x_axis', 'series_name', 'value']) and set 'table_title' to the chart heading."
 )
 
 

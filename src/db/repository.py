@@ -16,7 +16,10 @@ import pymupdf
 from pydantic import BaseModel, Field
 
 from src.config import Settings, get_settings
-from src.extraction.completeness import evaluate_page_completeness
+from src.extraction.completeness import (
+    detect_table_or_chart_anomalies,
+    evaluate_page_completeness,
+)
 from src.extraction.extractors.vision_llm import VisionLLMExtractor, VisionLLMUnavailableError
 from src.extraction.page_profiler import PageProfiler
 from src.extraction.router import (
@@ -381,6 +384,52 @@ class ReadbackReport(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+def _attach_cached_table_bboxes(
+    cache_dir: Path,
+    tables: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Attach bbox_json from Stage 2/3 disk cache to DB structured_tables rows when available."""
+    if not tables or not cache_dir.exists():
+        return tables
+
+    needed_pages = {int(t["physical_page_num"]) for t in tables if not t.get("bbox_json")}
+    if not needed_pages:
+        return tables
+
+    cached_by_page: dict[int, list[dict[str, Any]]] = {}
+    for path in cache_dir.glob("*.json"):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        pnum = payload.get("physical_page_num")
+        if pnum is None or int(pnum) not in needed_pages:
+            continue
+        pnum_i = int(pnum)
+        for c_tbl in payload.get("tables") or []:
+            if isinstance(c_tbl, dict) and c_tbl.get("bbox_json"):
+                cached_by_page.setdefault(pnum_i, []).append(c_tbl)
+
+    enriched: list[dict[str, Any]] = []
+    for tbl in tables:
+        if tbl.get("bbox_json"):
+            enriched.append(tbl)
+            continue
+        pnum_i = int(tbl["physical_page_num"])
+        db_md = str(tbl.get("markdown_text") or "").strip()
+        matched_box = None
+        for c_tbl in cached_by_page.get(pnum_i, ()):
+            c_md = str(c_tbl.get("markdown_text") or "").strip()
+            if db_md and c_md and db_md == c_md:
+                matched_box = c_tbl.get("bbox_json")
+                break
+        if matched_box is not None:
+            enriched.append({**tbl, "bbox_json": matched_box})
+        else:
+            enriched.append(tbl)
+    return enriched
+
+
 def index_source(
     conn: psycopg.Connection,
     source_id: UUID,
@@ -406,7 +455,7 @@ def index_source(
 
     units = conn.execute(
         """
-        SELECT unit_id, physical_page_num, unit_type, heading_path, content_text
+        SELECT unit_id, physical_page_num, unit_type, heading_path, content_text, bbox_json
         FROM extracted_units
         WHERE source_id = %s
         ORDER BY physical_page_num, unit_id
@@ -417,13 +466,14 @@ def index_source(
     tables = conn.execute(
         """
         SELECT table_id, physical_page_num, table_title, flattened_headers,
-               rows_json, detected_unit
+               rows_json, markdown_text, detected_unit
         FROM structured_tables
         WHERE source_id = %s
         ORDER BY physical_page_num, table_id
         """,
         (str(source_id),),
     ).fetchall()
+    tables_with_boxes = _attach_cached_table_bboxes(cfg.extraction_cache_dir, tables)
 
     unit_chunks = ch.chunk_extracted_units(
         units,
@@ -432,10 +482,11 @@ def index_source(
         attachment_filename=att_name,
     )
     table_chunks = ch.chunk_structured_tables(
-        tables,
+        tables_with_boxes,
         thread_id=thread_id,
         source_id=source_id,
         attachment_filename=att_name,
+        units=units,
     )
     all_chunks = [*unit_chunks, *table_chunks]
     emb.index_chunks(conn, all_chunks, source_id=source_id, thread_id=thread_id, replace_existing=True)
@@ -864,9 +915,13 @@ def ingest_eml_payloads(
 
 
 class RetryNeedsReviewReport(BaseModel):
-    """Summary of Vision LLM retry pass over status='needs_review' pages."""
+    """Summary of Vision LLM retry pass over status='needs_review' pages (and optional anomaly recheck)."""
 
     source_id: UUID
+    dry_run: bool = False
+    recheck_anomalies: bool = False
+    flagged_pages: list[int] = Field(default_factory=list)
+    anomaly_reasons: dict[int, list[str]] = Field(default_factory=dict)
     retried_pages: list[int] = Field(default_factory=list)
     recovered_pages: list[int] = Field(default_factory=list)
     still_needs_review: list[int] = Field(default_factory=list)
@@ -879,12 +934,14 @@ def retry_needs_review_pages(
     *,
     pdf_path: Path | str | None = None,
     delay_seconds: float = 4.0,
+    recheck_anomalies: bool = False,
+    dry_run: bool = False,
     settings: Settings | None = None,
     telemetry: TelemetryLogger | None = None,
     vision_extractor: VisionLLMExtractor | None = None,
     commit_per_page: bool = True,
 ) -> RetryNeedsReviewReport:
-    """Retry only status='needs_review' pages for source_id via Vision LLM and re-index recovered pages."""
+    """Retry status='needs_review' pages (and optionally re-flag anomalous pages) via Vision LLM."""
     cfg = settings or get_settings()
     cfg.ensure_directories()
 
@@ -914,9 +971,84 @@ def retry_needs_review_pages(
             f"Refusing to process source {source_id}; latest scan verdict={receipt_row['verdict']}"
         )
 
+    flagged_pages: list[int] = []
+    anomaly_reasons: dict[int, list[str]] = {}
+    bypass_cache_pages: set[int] = set()
+
+    if recheck_anomalies:
+        manifest_all = conn.execute(
+            """
+            SELECT physical_page_num, page_type, vector_drawing_count,
+                   has_table_signals, orientation_angle, selected_tool, status
+            FROM page_manifest
+            WHERE source_id = %s
+            ORDER BY physical_page_num ASC
+            """,
+            (str(source_id),),
+        ).fetchall()
+        table_rows = conn.execute(
+            """
+            SELECT physical_page_num, table_id, flattened_headers,
+                   rows_json, row_count, col_count
+            FROM structured_tables
+            WHERE source_id = %s
+            ORDER BY physical_page_num ASC, table_id ASC
+            """,
+            (str(source_id),),
+        ).fetchall()
+        unit_rows = conn.execute(
+            """
+            SELECT physical_page_num, unit_id, unit_type, content_text, extractor
+            FROM extracted_units
+            WHERE source_id = %s
+            ORDER BY physical_page_num ASC, unit_id ASC
+            """,
+            (str(source_id),),
+        ).fetchall()
+
+        tables_by_page: dict[int, list[dict[str, Any]]] = {}
+        for tr in table_rows:
+            tables_by_page.setdefault(int(tr["physical_page_num"]), []).append(tr)
+
+        units_by_page: dict[int, list[dict[str, Any]]] = {}
+        for ur in unit_rows:
+            units_by_page.setdefault(int(ur["physical_page_num"]), []).append(ur)
+
+        for pm_row in manifest_all:
+            pnum = int(pm_row["physical_page_num"])
+            reasons = detect_table_or_chart_anomalies(
+                tables_by_page.get(pnum, []),
+                units_by_page.get(pnum, []),
+                profile=pm_row,
+            )
+            if reasons:
+                flagged_pages.append(pnum)
+                anomaly_reasons[pnum] = reasons
+
+        if dry_run:
+            return RetryNeedsReviewReport(
+                source_id=source_id,
+                dry_run=True,
+                recheck_anomalies=True,
+                flagged_pages=flagged_pages,
+                anomaly_reasons=anomaly_reasons,
+            )
+
+        if flagged_pages:
+            conn.execute(
+                """
+                UPDATE page_manifest
+                SET status = 'needs_review'
+                WHERE source_id = %s AND physical_page_num = ANY(%s)
+                """,
+                (str(source_id), flagged_pages),
+            )
+            bypass_cache_pages = set(flagged_pages)
+
     pending_rows = conn.execute(
         """
-        SELECT physical_page_num, orientation_angle, selected_tool
+        SELECT physical_page_num, page_type, vector_drawing_count,
+               has_table_signals, orientation_angle, selected_tool
         FROM page_manifest
         WHERE source_id = %s AND status = 'needs_review'
         ORDER BY physical_page_num ASC
@@ -924,8 +1056,24 @@ def retry_needs_review_pages(
         (str(source_id),),
     ).fetchall()
 
+    if dry_run:
+        pending_pages = [int(r["physical_page_num"]) for r in pending_rows]
+        return RetryNeedsReviewReport(
+            source_id=source_id,
+            dry_run=True,
+            recheck_anomalies=recheck_anomalies,
+            flagged_pages=pending_pages,
+            anomaly_reasons={p: ["status:needs_review"] for p in pending_pages},
+        )
+
     if not pending_rows:
-        return RetryNeedsReviewReport(source_id=source_id)
+        return RetryNeedsReviewReport(
+            source_id=source_id,
+            dry_run=False,
+            recheck_anomalies=recheck_anomalies,
+            flagged_pages=flagged_pages,
+            anomaly_reasons=anomaly_reasons,
+        )
 
     resolved_pdf = Path(pdf_path) if pdf_path is not None else Path(str(src["raw_bytes_path"] or ""))
     if not resolved_pdf.is_file():
@@ -968,7 +1116,11 @@ def retry_needs_review_pages(
                 hint_orientation=int(row["orientation_angle"] or 0),
             )
             png_hash = cache.png_input_hash(png_bytes)
-            vlm_result = cache.get(png_hash, "vision_llm", vlm_fp, pnum)
+            vlm_result = (
+                None
+                if pnum in bypass_cache_pages
+                else cache.get(png_hash, "vision_llm", vlm_fp, pnum)
+            )
 
             if vlm_result is None:
                 if made_live_vlm_call and delay_seconds > 0:
@@ -989,7 +1141,7 @@ def retry_needs_review_pages(
                     still_needs_review.append(pnum)
                     continue
 
-            vlm_report = evaluate_page_completeness(vlm_result, png_bytes, cfg)
+            vlm_report = evaluate_page_completeness(vlm_result, png_bytes, cfg, profile=row)
             has_content = vlm_report.extracted_chars > 0 or len(vlm_result.tables) > 0
             if not vlm_report.passed and not has_content:
                 if commit_per_page:
@@ -1025,7 +1177,7 @@ def retry_needs_review_pages(
 
             page_units = conn.execute(
                 """
-                SELECT unit_id, physical_page_num, unit_type, heading_path, content_text
+                SELECT unit_id, physical_page_num, unit_type, heading_path, content_text, bbox_json
                 FROM extracted_units
                 WHERE source_id = %s AND physical_page_num = %s
                 ORDER BY unit_id
@@ -1035,13 +1187,14 @@ def retry_needs_review_pages(
             page_tables = conn.execute(
                 """
                 SELECT table_id, physical_page_num, table_title, flattened_headers,
-                       rows_json, detected_unit
+                       rows_json, markdown_text, detected_unit
                 FROM structured_tables
                 WHERE source_id = %s AND physical_page_num = %s
                 ORDER BY table_id
                 """,
                 (str(source_id), pnum),
             ).fetchall()
+            page_tables_boxed = _attach_cached_table_bboxes(cfg.extraction_cache_dir, page_tables)
 
             unit_chunks = chunker.chunk_extracted_units(
                 page_units,
@@ -1050,10 +1203,11 @@ def retry_needs_review_pages(
                 attachment_filename=att_name,
             )
             table_chunks = chunker.chunk_structured_tables(
-                page_tables,
+                page_tables_boxed,
                 thread_id=thread_id,
                 source_id=source_id,
                 attachment_filename=att_name,
+                units=page_units,
             )
             page_chunks = [*unit_chunks, *table_chunks]
             inserted_ids = embedder.index_chunks(
@@ -1072,6 +1226,10 @@ def retry_needs_review_pages(
 
     return RetryNeedsReviewReport(
         source_id=source_id,
+        dry_run=False,
+        recheck_anomalies=recheck_anomalies,
+        flagged_pages=flagged_pages,
+        anomaly_reasons=anomaly_reasons,
         retried_pages=retried_pages,
         recovered_pages=recovered_pages,
         still_needs_review=still_needs_review,

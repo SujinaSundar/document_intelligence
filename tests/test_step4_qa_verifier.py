@@ -120,7 +120,39 @@ def test_ast_calculator_decimal_units_and_safety() -> None:
     with pytest.raises(UnitMismatchError):
         execute_calculation_plan(bad_unit_plan)
 
-    # 4. Disallowed AST constructs rejected (calls, power, imports)
+    # 4. Sanitize thousands commas, equations ('= ...'), currency/unit suffixes, and spaced operand names
+    lit_plan = CalculationPlan(
+        expression="28,873 + (-181,784) + (-10,559)",
+        operands=[],
+        expected_unit="£m",
+        precision=0,
+    )
+    lit_res = execute_calculation_plan(lit_plan)
+    assert lit_res.calculated_decimal == Decimal("-163470")
+
+    eq_unit_plan = CalculationPlan(
+        expression="£28,873m + (-£181,784m) + (-10,559 £m) = -163,470 £m",
+        operands=[],
+        expected_unit="£m",
+        precision=0,
+    )
+    eq_unit_res = execute_calculation_plan(eq_unit_plan)
+    assert eq_unit_res.calculated_decimal == Decimal("-163470")
+
+    named_plan = CalculationPlan(
+        expression="Total assets + Total current liabilities + Total non-current liabilities",
+        operands=[
+            CalculationOperand(name="Total assets", reported_value="28873", raw_text="28,873", unit="£m"),
+            CalculationOperand(name="Total current liabilities", reported_value="-181784", raw_text="(181,784)", unit="£m"),
+            CalculationOperand(name="Total non-current liabilities", reported_value="-10559", raw_text="(10,559)", unit="£m"),
+        ],
+        expected_unit="£m",
+        precision=0,
+    )
+    named_res = execute_calculation_plan(named_plan)
+    assert named_res.calculated_decimal == Decimal("-163470")
+
+    # 5. Disallowed AST constructs rejected (calls, power, imports)
     for bad_expr in ("__import__('os').system('echo 1')", "2 ** 100000", "len(a)"):
         with pytest.raises(UnsafeCalculationError):
             execute_calculation_plan(
@@ -846,7 +878,7 @@ def test_step4_echo_guard_rerank_cap_token_budget_unwrap_and_verifier_normalizat
         assert any("entity_mismatch" in r for r in ver_bad.verifier_checks.failure_reasons)
         assert any("period_mismatch" in r for r in ver_bad.verifier_checks.failure_reasons)
 
-        # 2. Verify retriever reserves >=80% slots for PDF chunks, caps reranker to <=10 docs, and caps table text
+        # 2. Verify retriever reserves >=80% slots for PDF chunks, caps reranker to <=20 docs, and caps table text
         telemetry = TelemetryLogger(conn=conn)
         retriever = HybridRetriever(settings=settings, telemetry=telemetry, embedder=embedder)
         ret = retriever.retrieve(
@@ -860,7 +892,7 @@ def test_step4_echo_guard_rerank_cap_token_budget_unwrap_and_verifier_normalizat
         non_email_count = sum(1 for c in ret.chunks if c.chunk_type != "email_message")
         assert non_email_count >= 4  # >= 80% of 5
         rerank_events = [e for e in telemetry.events if e.stage == "rerank"]
-        assert rerank_events and rerank_events[-1].call_count <= 10
+        assert rerank_events and rerank_events[-1].call_count <= 20
         assert ret.parent_tables and len(ret.parent_tables[0].markdown_text) <= 2500
 
         # 3. Verify qa_synthesis prompt context <= 4,000 tokens, wrapped CandidateAnswer JSON unwrap, and 30s timeout / max_retries=1

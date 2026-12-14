@@ -32,7 +32,7 @@ _EMAIL_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
-_MAX_RERANK_CANDIDATES = 10
+_MAX_RERANK_CANDIDATES = 20
 _MAX_TABLE_CONTEXT_CHARS = 2400
 _MAX_TOTAL_TABLES_CHARS = 6000
 
@@ -304,6 +304,14 @@ def _extract_constraint_filters(
     return excluded_pdfs, excluded_phrases, preferred_phrases
 
 
+def _extract_excluded_filters(
+    constraints: list[ActiveConstraint] | None,
+) -> tuple[set[str], set[str]]:
+    """Backwards-compatible wrapper returning (excluded_attachment_filenames, excluded_phrases)."""
+    excluded_pdfs, excluded_phrases, _ = _extract_constraint_filters(constraints)
+    return excluded_pdfs, excluded_phrases
+
+
 def _contains_phrase(text: str, phrase: str) -> bool:
     """Match a constraint phrase cleanly using word/token boundaries."""
     if not text or not phrase:
@@ -446,7 +454,7 @@ class HybridRetriever:
             ordered_cids = sorted(filtered_cids, key=lambda c: adjusted_scores[c], reverse=True)
 
             # Reserve majority of rerank slots for PDF chunks when PDFs are present & query isn't email-specific,
-            # and strictly cap bge-reranker-base to top 10 candidates.
+            # and strictly cap bge-reranker-base to top 20 candidates.
             if has_pdf_chunks and not is_email_intent:
                 pdf_pool = [c for c in ordered_cids if candidates[c].get("chunk_type") != "email_message"]
                 min_pdf_rerank = min(len(pdf_pool), max(1, math.ceil(_MAX_RERANK_CANDIDATES * 0.8)))
@@ -460,7 +468,7 @@ class HybridRetriever:
             else:
                 rerank_cids = ordered_cids[:_MAX_RERANK_CANDIDATES]
 
-            # 4. Local cross-encoder reranking (BAAI/bge-reranker-base, capped to <= 10 candidates)
+            # 4. Local cross-encoder reranking (BAAI/bge-reranker-base, capped to <= 20 candidates)
             rerank_scores: dict[str, float] = {}
             rerank_active = bool(use_reranker and self.use_reranker)
             if rerank_active and rerank_cids:

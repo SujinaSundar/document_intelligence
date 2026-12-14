@@ -360,7 +360,7 @@ class AnswerVerifier:
                 failures=failures,
             )
 
-        # 1. Chunk existence in PostgreSQL (and scope verification)
+        # 1. Chunk existence in PostgreSQL (resolving any cited footnote/unit UUIDs to their containing chunks)
         cited_strs = [str(cid) for cid in dict.fromkeys(candidate.cited_chunk_ids)]
         rows = conn.execute(
             """
@@ -376,6 +376,45 @@ class AnswerVerifier:
 
         db_chunks: dict[str, dict[str, Any]] = {str(r["chunk_id"]): r for r in rows}
         missing_cids = [cid for cid in cited_strs if cid not in db_chunks]
+        resolved_unit_to_chunk: dict[str, str] = {}
+        if missing_cids:
+            still_missing: list[str] = []
+            tid_param = str(thread_id) if thread_id is not None else None
+            for mcid in missing_cids:
+                u_row = conn.execute(
+                    """
+                    SELECT c.chunk_id, c.thread_id, c.source_id, c.physical_page_num,
+                           c.chunk_type, c.parent_table_id, c.content_text, c.metadata_json,
+                           s.attachment_filename
+                    FROM chunks c
+                    LEFT JOIN sources s ON s.source_id = c.source_id
+                    WHERE (c.metadata_json->'unit_ids' @> to_jsonb(%s::text)
+                           OR c.metadata_json->>'unit_id' = %s)
+                      AND (%s::uuid IS NULL OR c.thread_id = %s::uuid)
+                    ORDER BY c.chunk_id
+                    LIMIT 1
+                    """,
+                    (mcid, mcid, tid_param, tid_param),
+                ).fetchone()
+                if u_row is not None:
+                    real_cid = str(u_row["chunk_id"])
+                    resolved_unit_to_chunk[mcid] = real_cid
+                    db_chunks[mcid] = u_row
+                    db_chunks[real_cid] = u_row
+                else:
+                    still_missing.append(mcid)
+            missing_cids = still_missing
+
+        if resolved_unit_to_chunk:
+            dedup_cited: list[UUID] = []
+            seen_u: set[UUID] = set()
+            for orig_cid in candidate.cited_chunk_ids:
+                mapped_uuid = UUID(resolved_unit_to_chunk.get(str(orig_cid), str(orig_cid)))
+                if mapped_uuid not in seen_u:
+                    seen_u.add(mapped_uuid)
+                    dedup_cited.append(mapped_uuid)
+            candidate = candidate.model_copy(update={"cited_chunk_ids": dedup_cited})
+
         if missing_cids:
             failures.append(f"cited_chunks_not_found_in_db:{','.join(missing_cids)}")
         else:

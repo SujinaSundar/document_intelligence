@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import struct
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+import cv2
+import numpy as np
+import pymupdf
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel, Field
 
 from src.config import Settings, get_settings
@@ -21,6 +25,7 @@ from src.db.repository import (
     ingest_eml_payloads,
     verify_readback,
 )
+from src.extraction.router import auto_deskew_png
 from src.intake.malware_scanner import ClamAVUnavailableError
 from src.qa.retriever import HybridRetriever
 from src.qa.thread_resolver import ThreadResolver
@@ -42,6 +47,7 @@ class CitedEvidenceSnippet(BaseModel):
     """Source chunk + optional parent table markdown surfaced for UI display."""
 
     chunk_id: UUID
+    source_id: UUID | None = None
     chunk_type: str
     attachment_filename: str | None = None
     physical_page_num: int | None = None
@@ -56,6 +62,191 @@ class EnrichedAnswerResponse(BaseModel):
     evidence: list[CitedEvidenceSnippet] = Field(default_factory=list)
 
 
+def _normalize_bbox(bbox_json: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Normalize stored BBox dict into [0..1] display-image fractions."""
+    if not isinstance(bbox_json, dict):
+        return None
+    try:
+        x0 = float(bbox_json["x0"])
+        y0 = float(bbox_json["y0"])
+        x1 = float(bbox_json["x1"])
+        y1 = float(bbox_json["y1"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+    coord_space = str(bbox_json.get("coord_space") or "image_px")
+    if coord_space == "norm_1000":
+        src_w, src_h = 1000.0, 1000.0
+    else:
+        src_w = float(bbox_json.get("width") or 0.0)
+        src_h = float(bbox_json.get("height") or 0.0)
+    if src_w <= 0.0 or src_h <= 0.0:
+        return None
+
+    nx0 = max(0.0, min(1.0, min(x0, x1) / src_w))
+    ny0 = max(0.0, min(1.0, min(y0, y1) / src_h))
+    nx1 = max(0.0, min(1.0, max(x0, x1) / src_w))
+    ny1 = max(0.0, min(1.0, max(y0, y1) / src_h))
+    return {
+        "x0": round(nx0, 6),
+        "y0": round(ny0, 6),
+        "x1": round(nx1, 6),
+        "y1": round(ny1, 6),
+        "coord_space": coord_space,
+    }
+
+
+def _resolve_cached_table_bboxes(
+    cache_dir: Path,
+    physical_page_num: int,
+    db_tables: list[dict[str, Any]],
+    selected_tool: str | None,
+) -> dict[str, dict[str, Any]]:
+    """Resolve normalized table bounding boxes from cached Stage 2/3 page results if available."""
+    if not db_tables or not cache_dir.exists():
+        return {}
+
+    page_token_spaced = f'"physical_page_num": {physical_page_num}'
+    page_token_compact = f'"physical_page_num":{physical_page_num}'
+
+    candidates: list[Path] = []
+    if selected_tool:
+        prefix = "docling_" if selected_tool.startswith("docling") else f"{selected_tool}_"
+        candidates.extend(cache_dir.glob(f"{prefix}*.json"))
+    seen = {p for p in candidates}
+    for p in cache_dir.glob("*.json"):
+        if p not in seen:
+            candidates.append(p)
+
+    cached_tables: list[dict[str, Any]] = []
+    for path in candidates:
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if page_token_spaced not in raw_text and page_token_compact not in raw_text:
+            continue
+        try:
+            payload = json.loads(raw_text)
+        except json.JSONDecodeError:
+            continue
+        if int(payload.get("physical_page_num") or 0) != physical_page_num:
+            continue
+        for tbl in payload.get("tables") or []:
+            if isinstance(tbl, dict) and tbl.get("bbox_json"):
+                cached_tables.append(tbl)
+        if cached_tables and selected_tool and payload.get("extractor") == selected_tool:
+            break
+
+    if not cached_tables:
+        return {}
+
+    resolved: dict[str, dict[str, Any]] = {}
+    used_indices: set[int] = set()
+    for db_tbl in db_tables:
+        tid = str(db_tbl["table_id"])
+        db_md = str(db_tbl.get("markdown_text") or "").strip()
+        for idx, c_tbl in enumerate(cached_tables):
+            if idx in used_indices:
+                continue
+            c_md = str(c_tbl.get("markdown_text") or "").strip()
+            if db_md and c_md and db_md == c_md:
+                norm = _normalize_bbox(c_tbl.get("bbox_json"))
+                if norm is not None:
+                    resolved[tid] = norm
+                    used_indices.add(idx)
+                    break
+    return resolved
+
+
+def _png_dimensions(png_bytes: bytes) -> tuple[int, int]:
+    if len(png_bytes) >= 24 and png_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", png_bytes[16:24])
+        return int(w), int(h)
+    return 0, 0
+
+
+def _render_source_page_png(
+    cfg: Settings,
+    *,
+    source_row: dict[str, Any],
+    page_num: int,
+    selected_tool: str | None,
+    orientation_angle: int,
+    unit_bboxes: list[dict[str, Any]],
+) -> tuple[bytes, int, int]:
+    """Render and cache a PDF page PNG matching the active extractor's orientation frame."""
+    pdf_path = Path(str(source_row["raw_bytes_path"]))
+    if not pdf_path.exists():
+        raise HTTPException(status_code=404, detail=f"PDF file missing on disk: {pdf_path.name}")
+
+    # Determine whether extractor operated on deskewed raster vs raw upright PyMuPDF coords
+    use_deskew = (selected_tool or "") not in ("", "pymupdf")
+    if not use_deskew and unit_bboxes:
+        # Fallback: if all stored unit bboxes use raster/norm_1000 space, match deskewed raster
+        use_deskew = any(
+            str(b.get("coord_space") or "") in ("image_px", "norm_1000")
+            for b in unit_bboxes
+            if isinstance(b, dict)
+        )
+
+    cache_root = cfg.data_dir / "ui_page_cache"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    sha_prefix = str(source_row["sha256"])[:16]
+    cache_name = f"{sha_prefix}_p{page_num}_{'deskew300' if use_deskew else 'raw'}_rot{orientation_angle}_v2.png"
+    cache_path = cache_root / cache_name
+    if cache_path.exists():
+        cached_bytes = cache_path.read_bytes()
+        img_w, img_h = _png_dimensions(cached_bytes)
+        if img_w > 0 and img_h > 0:
+            return cached_bytes, img_w, img_h
+
+    doc = pymupdf.open(pdf_path)
+    try:
+        if page_num < 1 or page_num > len(doc):
+            raise HTTPException(
+                status_code=404,
+                detail=f"Page {page_num} out of bounds (1..{len(doc)})",
+            )
+        page = doc.load_page(page_num - 1)
+        # Visual extractors run deskew at 300 DPI; render at 300 DPI before auto_deskew_png
+        # so 90/270 orientation selection matches stored bounding boxes identically.
+        render_dpi = 300.0 if use_deskew else 150.0
+        scale = render_dpi / 72.0
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+        raw_png = pix.tobytes("png")
+        raw_w, raw_h = int(pix.width), int(pix.height)
+    finally:
+        doc.close()
+
+    if use_deskew:
+        deskewed_png, img_w, img_h, _ = auto_deskew_png(
+            raw_png, hint_orientation=int(orientation_angle or 0)
+        )
+        # Downsample 50% for fast browser rendering while preserving exact orientation & [0..1] aspect
+        arr = np.frombuffer(deskewed_png, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is not None and max(img_w, img_h) > 1800:
+            scaled = cv2.resize(
+                img,
+                (max(1, img_w // 2), max(1, img_h // 2)),
+                interpolation=cv2.INTER_AREA,
+            )
+            ok, enc = cv2.imencode(".png", scaled)
+            if ok:
+                png_bytes = enc.tobytes()
+                img_h, img_w = scaled.shape[:2]
+            else:
+                png_bytes = deskewed_png
+        else:
+            png_bytes = deskewed_png
+    else:
+        png_bytes, img_w, img_h = raw_png, raw_w, raw_h
+
+    cache_path.write_bytes(png_bytes)
+    return png_bytes, img_w, img_h
+
+
 def _enrich_answer(conn: Any, ans: VerifiedAnswer) -> EnrichedAnswerResponse:
     if not ans.cited_chunk_ids:
         return EnrichedAnswerResponse(answer=ans, evidence=[])
@@ -63,7 +254,7 @@ def _enrich_answer(conn: Any, ans: VerifiedAnswer) -> EnrichedAnswerResponse:
     cids = [str(cid) for cid in ans.cited_chunk_ids]
     rows = conn.execute(
         """
-        SELECT c.chunk_id, c.chunk_type, c.physical_page_num, c.content_text,
+        SELECT c.chunk_id, c.source_id, c.chunk_type, c.physical_page_num, c.content_text,
                s.attachment_filename, st.markdown_text AS parent_table_markdown
         FROM chunks c
         LEFT JOIN sources s ON s.source_id = c.source_id
@@ -81,6 +272,7 @@ def _enrich_answer(conn: Any, ans: VerifiedAnswer) -> EnrichedAnswerResponse:
         snippets.append(
             CitedEvidenceSnippet(
                 chunk_id=UUID(cid),
+                source_id=UUID(str(r["source_id"])) if r["source_id"] else None,
                 chunk_type=str(r["chunk_type"]),
                 attachment_filename=r["attachment_filename"],
                 physical_page_num=r["physical_page_num"],
@@ -411,6 +603,240 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "estimated_cost_usd": f"{sum(float(s['estimated_cost_usd']) for s in stages):.6f}",
         }
         return {"thread_id": str(thread_id), "stages": stages, "totals": totals}
+
+    @application.get("/api/sources/{source_id}/pages/{page_num}/image")
+    def api_source_page_image(source_id: UUID, page_num: int) -> Response:
+        if page_num < 1:
+            raise HTTPException(status_code=400, detail="page_num must be >= 1")
+        with get_connection(cfg) as conn:
+            src_row = conn.execute(
+                """
+                SELECT source_id, sha256, raw_bytes_path, physical_page_count, attachment_filename
+                FROM sources
+                WHERE source_id = %s
+                """,
+                (str(source_id),),
+            ).fetchone()
+            if src_row is None:
+                raise HTTPException(status_code=404, detail=f"Source {source_id} not found")
+            if src_row["physical_page_count"] and page_num > int(src_row["physical_page_count"]):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Page {page_num} exceeds document page count ({src_row['physical_page_count']})",
+                )
+            pm_row = conn.execute(
+                """
+                SELECT selected_tool, orientation_angle
+                FROM page_manifest
+                WHERE source_id = %s AND physical_page_num = %s
+                """,
+                (str(source_id), page_num),
+            ).fetchone()
+            unit_rows = conn.execute(
+                """
+                SELECT bbox_json FROM extracted_units
+                WHERE source_id = %s AND physical_page_num = %s AND bbox_json IS NOT NULL
+                LIMIT 10
+                """,
+                (str(source_id), page_num),
+            ).fetchall()
+
+        png_bytes, img_w, img_h = _render_source_page_png(
+            cfg,
+            source_row=src_row,
+            page_num=page_num,
+            selected_tool=pm_row["selected_tool"] if pm_row else None,
+            orientation_angle=int(pm_row["orientation_angle"]) if pm_row else 0,
+            unit_bboxes=[r["bbox_json"] for r in unit_rows if r["bbox_json"]],
+        )
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={
+                "X-Image-Width": str(img_w),
+                "X-Image-Height": str(img_h),
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @application.get("/api/sources/{source_id}/pages/{page_num}/inspect")
+    def api_source_page_inspect(source_id: UUID, page_num: int) -> dict[str, Any]:
+        if page_num < 1:
+            raise HTTPException(status_code=400, detail="page_num must be >= 1")
+        with get_connection(cfg) as conn:
+            src_row = conn.execute(
+                """
+                SELECT source_id, thread_id, attachment_filename, physical_page_count, sha256, status
+                FROM sources
+                WHERE source_id = %s
+                """,
+                (str(source_id),),
+            ).fetchone()
+            if src_row is None:
+                raise HTTPException(status_code=404, detail=f"Source {source_id} not found")
+            if src_row["physical_page_count"] and page_num > int(src_row["physical_page_count"]):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Page {page_num} exceeds document page count ({src_row['physical_page_count']})",
+                )
+
+            pm_row = conn.execute(
+                """
+                SELECT physical_page_num, page_type, native_text_chars, vector_drawing_count,
+                       embedded_image_area_ratio, text_column_count, orientation_angle,
+                       mixed_native_image, has_table_signals, selected_tool, escalated_to_vlm,
+                       ink_coverage_ratio, extracted_bbox_coverage, confidence, status
+                FROM page_manifest
+                WHERE source_id = %s AND physical_page_num = %s
+                """,
+                (str(source_id), page_num),
+            ).fetchone()
+
+            unit_rows = conn.execute(
+                """
+                SELECT unit_id, unit_type, heading_path, content_text,
+                       bbox_json, confidence, extractor
+                FROM extracted_units
+                WHERE source_id = %s AND physical_page_num = %s
+                """,
+                (str(source_id), page_num),
+            ).fetchall()
+
+            table_rows = conn.execute(
+                """
+                SELECT table_id, table_title, flattened_headers, rows_json, markdown_text,
+                       detected_unit, row_count, col_count, integrity_status
+                FROM structured_tables
+                WHERE source_id = %s AND physical_page_num = %s
+                ORDER BY table_id
+                """,
+                (str(source_id), page_num),
+            ).fetchall()
+
+            chunk_rows = conn.execute(
+                """
+                SELECT chunk_id, chunk_type, parent_table_id, token_count, content_text,
+                       metadata_json,
+                       (embedding IS NOT NULL) AS has_embedding,
+                       (tsv IS NOT NULL) AS has_tsv
+                FROM chunks
+                WHERE source_id = %s AND physical_page_num = %s
+                ORDER BY chunk_type, chunk_id
+                """,
+                (str(source_id), page_num),
+            ).fetchall()
+
+        unit_box_by_id: dict[str, dict[str, Any]] = {}
+        units_out: list[dict[str, Any]] = []
+        for u in unit_rows:
+            uid_str = str(u["unit_id"])
+            norm = _normalize_bbox(u["bbox_json"])
+            if norm is not None:
+                unit_box_by_id[uid_str] = norm
+            units_out.append(
+                {
+                    "unit_id": uid_str,
+                    "unit_type": u["unit_type"],
+                    "heading_path": u["heading_path"],
+                    "content_text": u["content_text"],
+                    "confidence": u["confidence"],
+                    "extractor": u["extractor"],
+                    "bbox_json": u["bbox_json"],
+                    "norm_box": norm,
+                }
+            )
+        units_out.sort(
+            key=lambda item: (
+                item["norm_box"]["y0"] if item["norm_box"] else 999.0,
+                item["norm_box"]["x0"] if item["norm_box"] else 999.0,
+                item["unit_id"],
+            )
+        )
+
+        selected_tool = pm_row["selected_tool"] if pm_row else None
+        table_box_by_id = _resolve_cached_table_bboxes(
+            cfg.extraction_cache_dir,
+            page_num,
+            table_rows,
+            selected_tool,
+        )
+        tables_out: list[dict[str, Any]] = []
+        for t in table_rows:
+            tid_str = str(t["table_id"])
+            norm_box = table_box_by_id.get(tid_str)
+            tables_out.append(
+                {
+                    "table_id": tid_str,
+                    "table_title": t["table_title"],
+                    "flattened_headers": t["flattened_headers"] or [],
+                    "rows_json": t["rows_json"] or [],
+                    "markdown_text": t["markdown_text"],
+                    "detected_unit": t["detected_unit"],
+                    "row_count": int(t["row_count"] or 0),
+                    "col_count": int(t["col_count"] or 0),
+                    "integrity_status": t["integrity_status"],
+                    "norm_box": norm_box,
+                }
+            )
+        tables_out.sort(
+            key=lambda item: (
+                item["norm_box"]["y0"] if item["norm_box"] else 999.0,
+                item["norm_box"]["x0"] if item["norm_box"] else 999.0,
+                item["table_id"],
+            )
+        )
+
+        chunks_out: list[dict[str, Any]] = []
+        for c in chunk_rows:
+            meta = c["metadata_json"] if isinstance(c["metadata_json"], dict) else {}
+            raw_uids = meta.get("unit_ids") if isinstance(meta.get("unit_ids"), list) else []
+            linked_uids = [str(uid) for uid in raw_uids]
+            if not linked_uids and meta.get("unit_id"):
+                linked_uids = [str(meta["unit_id"])]
+            ptid = str(c["parent_table_id"]) if c["parent_table_id"] else None
+            boxes: list[dict[str, Any]] = []
+            for uid_str in linked_uids:
+                b = unit_box_by_id.get(uid_str)
+                if b is not None:
+                    boxes.append({**b, "ref_id": uid_str})
+            if ptid and ptid in table_box_by_id:
+                boxes.append({**table_box_by_id[ptid], "ref_id": ptid})
+            chunks_out.append(
+                {
+                    "chunk_id": str(c["chunk_id"]),
+                    "chunk_type": c["chunk_type"],
+                    "parent_table_id": ptid,
+                    "token_count": int(c["token_count"] or 0),
+                    "content_text": c["content_text"],
+                    "has_embedding": bool(c["has_embedding"]),
+                    "has_tsv": bool(c["has_tsv"]),
+                    "metadata_json": meta,
+                    "linked_unit_ids": linked_uids,
+                    "norm_boxes": boxes,
+                }
+            )
+        chunks_out.sort(
+            key=lambda item: (
+                item["norm_boxes"][0]["y0"] if item["norm_boxes"] else 999.0,
+                item["norm_boxes"][0]["x0"] if item["norm_boxes"] else 999.0,
+                item["chunk_id"],
+            )
+        )
+
+        return {
+            "source": {
+                "source_id": str(src_row["source_id"]),
+                "thread_id": str(src_row["thread_id"]) if src_row["thread_id"] else None,
+                "attachment_filename": src_row["attachment_filename"],
+                "physical_page_count": int(src_row["physical_page_count"] or 0),
+                "sha256": src_row["sha256"],
+                "status": src_row["status"],
+            },
+            "page_manifest": dict(pm_row) if pm_row else None,
+            "extracted_units": units_out,
+            "structured_tables": tables_out,
+            "stored_chunks": chunks_out,
+        }
 
     return application
 

@@ -91,7 +91,7 @@
       outline-offset: 2px;
     }
     main {
-      max-width: 1240px;
+      max-width: min(1720px, 98vw);
       margin: 1.25rem auto;
       padding: 0 1rem 2.5rem;
     }
@@ -235,6 +235,205 @@
     }
     details { margin-top: 0.5rem; }
     summary { cursor: pointer; font-weight: 600; font-size: 0.88rem; }
+    .inspector-split {
+      display: grid;
+      grid-template-columns: minmax(340px, 1fr) minmax(480px, 1.35fr);
+      gap: 1rem;
+      margin-top: 0.85rem;
+      align-items: start;
+    }
+    .inspector-data-cols {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.85rem;
+      min-inline-size: 0;
+    }
+    @media (max-width: 1120px) {
+      .inspector-split { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 760px) {
+      .inspector-data-cols { grid-template-columns: 1fr; }
+    }
+    .pdf-viewport {
+      overflow: auto;
+      max-block-size: min(74vh, 860px);
+      scrollbar-gutter: stable;
+      overscroll-behavior: contain;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #e2e8f0;
+      padding: 0.75rem;
+      text-align: center;
+    }
+    .pdf-stage {
+      position: relative;
+      display: inline-block;
+      background: #ffffff;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.14);
+      max-inline-size: 100%;
+    }
+    .pdf-stage img {
+      display: block;
+      block-size: auto;
+    }
+    .pdf-bbox-ambient {
+      position: absolute;
+      border: 1px dashed rgba(37, 99, 235, 0.48);
+      background: rgba(59, 130, 246, 0.06);
+      padding: 0;
+      margin: 0;
+      min-height: 6px;
+      min-width: 6px;
+      border-radius: 2px;
+      font-weight: 400;
+    }
+    .pdf-bbox-ambient:hover {
+      border-style: solid;
+      background: rgba(59, 130, 246, 0.18);
+    }
+    .pdf-bbox-active {
+      position: absolute;
+      border: 3px solid #dc2626;
+      background: rgba(250, 204, 21, 0.28);
+      box-shadow: 0 0 0 3px rgba(250, 204, 21, 0.45);
+      border-radius: 4px;
+      pointer-events: none;
+      z-index: 3;
+    }
+    .pdf-bbox-label {
+      position: absolute;
+      inset-block-start: -1.35rem;
+      inset-inline-start: 0;
+      background: #991b1b;
+      color: #ffffff;
+      font-size: 0.7rem;
+      font-weight: 700;
+      padding: 0.08rem 0.4rem;
+      border-radius: 4px;
+      white-space: nowrap;
+    }
+    .inspect-pane {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.75rem;
+      min-inline-size: 0;
+    }
+    .inspect-scroll-list {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-auto-rows: max-content;
+      gap: 0.65rem;
+      max-block-size: min(72vh, 840px);
+      overflow-y: auto;
+      scrollbar-gutter: stable;
+      overscroll-behavior: contain;
+      padding-inline-end: 0.25rem;
+    }
+    .inspect-item-btn {
+      inline-size: 100%;
+      flex: none;
+      text-align: left;
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 0.7rem 0.8rem;
+      border-radius: 8px;
+      min-height: 44px;
+      height: auto;
+      font-weight: 400;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .inspect-card-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.4rem;
+      width: 100%;
+      padding-bottom: 0.35rem;
+      border-bottom: 1px solid #e2e8f0;
+      font-size: 0.78rem;
+    }
+    .inspect-meta-left {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.35rem;
+    }
+    .inspect-meta-right {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.72rem;
+      color: var(--muted);
+    }
+    .chunk-section-tag {
+      font-size: 0.76rem;
+      font-weight: 600;
+      color: #1e40af;
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      border-radius: 4px;
+      padding: 0.12rem 0.45rem;
+      align-self: flex-start;
+    }
+    .mini-table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #ffffff;
+    }
+    .mini-data-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.78rem;
+      line-height: 1.35;
+    }
+    .mini-data-table th {
+      position: static;
+      background: #f1f5f9;
+      color: #0f172a;
+      font-weight: 700;
+      text-align: left;
+      padding: 0.35rem 0.5rem;
+      border-bottom: 1px solid #cbd5e1;
+      border-right: 1px solid #e2e8f0;
+      white-space: nowrap;
+    }
+    .mini-data-table td {
+      padding: 0.32rem 0.5rem;
+      border-bottom: 1px solid #e2e8f0;
+      border-right: 1px solid #e2e8f0;
+      color: #1e293b;
+      vertical-align: top;
+    }
+    .mini-data-table tbody tr:nth-child(even) {
+      background: #f8fafc;
+    }
+    .inspect-item-btn:hover {
+      border-color: #64748b;
+      background: #f8fafc;
+    }
+    .inspect-item-btn[aria-pressed="true"] {
+      border-color: #1d4ed8;
+      background: #eff6ff;
+      box-shadow: inset 4px 0 0 #1d4ed8;
+    }
+    .inspect-item-btn.is-linked {
+      border-color: #d97706;
+      background: #fffbeb;
+      box-shadow: inset 4px 0 0 #d97706;
+    }
+    .inspect-text-preview {
+      font-size: 0.875rem;
+      line-height: 1.55;
+      color: #0f172a;
+      white-space: pre-wrap;
+      margin: 0;
+    }
   </style>
 </head>
 <body>
@@ -262,6 +461,7 @@
       <button type="button" role="tab" id="tab-thread" aria-selected="false" tabindex="-1">2. Email Thread &amp; Directives</button>
       <button type="button" role="tab" id="tab-storage" aria-selected="false" tabindex="-1">3. Storage &amp; Readback</button>
       <button type="button" role="tab" id="tab-qa" aria-selected="false" tabindex="-1">4. Ask &amp; Verified Answers</button>
+      <button type="button" role="tab" id="tab-inspector" aria-selected="false" tabindex="-1">5. PDF Side-by-Side Inspector</button>
     </div>
 
     <!-- Tab 1: Ingest & Profile -->
@@ -390,6 +590,7 @@
                   <th>Ink Cov</th>
                   <th>Conf</th>
                   <th>Status</th>
+                  <th>Inspect</th>
                 </tr>
               </thead>
               <tbody id="manifest-tbody"></tbody>
@@ -427,13 +628,103 @@
         <div id="answers-list" class="stack" style="margin-top: 1rem;"></div>
       </div>
     </section>
+
+    <!-- Tab 5: Original PDF vs. Extracted vs. Stored Side-by-Side Inspector -->
+    <section role="tabpanel" id="panel-inspector" aria-labelledby="tab-inspector" hidden>
+      <div class="panel-card">
+        <div class="row-actions" style="justify-content: space-between;">
+          <div>
+            <h2 style="margin: 0; font-size: 1.05rem;">Original PDF vs. Extracted &amp; Stored Data</h2>
+            <p style="margin: 0.2rem 0 0; font-size: 0.85rem; color: var(--muted);">
+              Click any extracted unit, structured table, or stored DB chunk to highlight its source block on the original PDF.
+            </p>
+          </div>
+          <div id="inspect-page-badges" class="row-actions"></div>
+        </div>
+
+        <form id="inspect-nav-form" class="card row-actions" style="margin-top: 0.75rem; justify-content: space-between;">
+          <div class="row-actions">
+            <label for="inspect-source-select">PDF Attachment</label>
+            <select id="inspect-source-select" name="source_id">
+              <option value="">No PDF attachments in thread</option>
+            </select>
+
+            <button type="button" id="inspect-prev-btn">Prev</button>
+            <label for="inspect-page-input">Page</label>
+            <input id="inspect-page-input" type="number" min="1" value="1" style="width: 5.2rem;" />
+            <span id="inspect-page-total" style="font-size: 0.88rem; color: var(--muted);">of 1</span>
+            <button type="submit" id="inspect-go-btn" class="primary">Load Page</button>
+            <button type="button" id="inspect-next-btn">Next</button>
+          </div>
+          <div class="row-actions">
+            <label for="inspect-zoom-select">Zoom</label>
+            <select id="inspect-zoom-select">
+              <option value="fit">Fit width</option>
+              <option value="100">100%</option>
+              <option value="150">150%</option>
+            </select>
+            <input type="checkbox" id="inspect-show-all-boxes" checked />
+            <label for="inspect-show-all-boxes">Show all boxes</label>
+          </div>
+        </form>
+
+        <div class="inspector-split">
+          <!-- Left: Original PDF Page Canvas + Bounding Box Highlights -->
+          <div class="inspect-pane">
+            <div class="row-actions" style="justify-content: space-between; margin-bottom: 0.5rem;">
+              <h3 style="margin: 0;">Original PDF Source</h3>
+              <span id="inspect-bbox-readout" class="mono" style="color: var(--muted);">Click an extracted or stored block</span>
+            </div>
+            <div id="pdf-viewport" class="pdf-viewport" tabindex="0" role="region" aria-label="Original PDF page viewer">
+              <figure style="margin: 0; display: inline-block;">
+                <div id="pdf-stage" class="pdf-stage">
+                  <img id="pdf-page-img" alt="Original PDF page preview" style="width: 100%;" />
+                  <div id="pdf-overlay-layer" style="position: absolute; inset: 0;"></div>
+                </div>
+                <figcaption id="pdf-stage-caption" class="mono" style="margin-top: 0.4rem; color: var(--muted); font-size: 0.78rem;"></figcaption>
+              </figure>
+            </div>
+          </div>
+
+          <!-- Right: Extracted Data alongside Stored Data -->
+          <div class="inspector-data-cols">
+            <div class="inspect-pane">
+              <div class="row-actions" style="justify-content: space-between; margin-bottom: 0.5rem;">
+                <h3 style="margin: 0;">Extracted Data</h3>
+                <span id="inspect-extracted-count" class="badge neutral">0</span>
+              </div>
+              <div id="inspect-extracted-list" class="inspect-scroll-list"></div>
+            </div>
+
+            <div class="inspect-pane">
+              <div class="row-actions" style="justify-content: space-between; margin-bottom: 0.5rem;">
+                <h3 style="margin: 0;">Stored Data (PostgreSQL Chunks)</h3>
+                <span id="inspect-stored-count" class="badge neutral">0</span>
+              </div>
+              <div id="inspect-stored-list" class="inspect-scroll-list"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <script>
     const state = {
       threadId: null,
       manifestRows: [],
+      sources: [],
       answers: [],
+      inspect: {
+        sourceId: null,
+        pageNum: 1,
+        maxPages: 1,
+        data: null,
+        selectedKind: null,
+        selectedId: null,
+        activeBoxes: [],
+        activeLabel: '',
+      },
     };
 
     const statusEl = document.getElementById('global-status');
@@ -473,6 +764,7 @@
         t.setAttribute('aria-selected', selected ? 'true' : 'false');
         t.setAttribute('tabindex', selected ? '0' : '-1');
       }
+      tabBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       for (const p of panels) {
         const active = p.id === targetId;
         p.hidden = !active;
@@ -532,9 +824,11 @@
         fetchJson(`/api/threads/${tid}/directives`),
         fetchJson(`/api/threads/${tid}/telemetry`),
       ]);
+      state.sources = statusData.sources || [];
       renderStatusAndTelemetry(statusData, telData);
       renderDirectives(dirData);
       renderManifestTable();
+      populateInspectorSources();
     }
 
     function renderStatusAndTelemetry(statusData, telData) {
@@ -697,6 +991,11 @@
             el('td', {}, r.confidence != null ? Number(r.confidence).toFixed(2) : ''),
             el('td', {}, r.status)
           );
+          const inspectBtn = el('button', { type: 'button', style: 'min-height:30px;padding:0.2rem 0.55rem;font-size:0.78rem;' }, 'Inspect');
+          inspectBtn.addEventListener('click', () => openPageInInspector(r.source_id, r.physical_page_num));
+          const actionTd = el('td');
+          actionTd.append(inspectBtn);
+          tr.append(actionTd);
           return tr;
         })
       );
@@ -750,7 +1049,14 @@
             det.append(el('summary', {}, `Source Evidence (${item.evidence.length} cited chunk(s))`));
             for (const ev of item.evidence) {
               const evDiv = el('div', { style: 'margin-top:0.45rem;padding:0.5rem;border:1px solid var(--border);border-radius:6px;background:var(--surface);' });
-              evDiv.append(el('div', { class: 'mono', style: 'color:var(--muted);' }, `${ev.attachment_filename || 'email_message'} | page ${ev.physical_page_num ?? '-'} | ${ev.chunk_type} | ${ev.chunk_id}`));
+              const evHead = el('div', { class: 'row-actions', style: 'justify-content:space-between;' });
+              evHead.append(el('div', { class: 'mono', style: 'color:var(--muted);' }, `${ev.attachment_filename || 'email_message'} | page ${ev.physical_page_num ?? '-'} | ${ev.chunk_type} | ${ev.chunk_id}`));
+              if (ev.source_id && ev.physical_page_num) {
+                const jumpBtn = el('button', { type: 'button', style: 'min-height:28px;padding:0.15rem 0.55rem;font-size:0.76rem;' }, `Inspect p.${ev.physical_page_num}`);
+                jumpBtn.addEventListener('click', () => openPageInInspector(ev.source_id, ev.physical_page_num, { kind: 'chunk', id: ev.chunk_id }));
+                evHead.append(jumpBtn);
+              }
+              evDiv.append(evHead);
               evDiv.append(el('pre', { class: 'code-box' }, ev.content_text));
               if (ev.parent_table_markdown) {
                 evDiv.append(el('pre', { class: 'code-box' }, ev.parent_table_markdown));
@@ -889,6 +1195,483 @@
     });
 
     loadThreads().catch((err) => setStatus(`Initialization note: ${err.message}`));
+
+    // ---- Tab 5: Original PDF vs. Extracted vs. Stored Side-by-Side Inspector ----
+    const inspectSourceSelect = document.getElementById('inspect-source-select');
+    const inspectPageInput = document.getElementById('inspect-page-input');
+    const inspectZoomSelect = document.getElementById('inspect-zoom-select');
+    const inspectShowAllBoxes = document.getElementById('inspect-show-all-boxes');
+    const pdfPageImg = document.getElementById('pdf-page-img');
+    const pdfOverlayLayer = document.getElementById('pdf-overlay-layer');
+
+    function populateInspectorSources(preferredSourceId = null) {
+      const validSources = (state.sources || []).filter((s) => s.physical_page_count > 0);
+      if (!validSources.length) {
+        clearAndAppend(inspectSourceSelect, [el('option', { value: '' }, 'No PDF attachments in thread')]);
+        state.inspect.sourceId = null;
+        state.inspect.data = null;
+        renderInspectorEmpty('Select a thread with PDF attachments to inspect.');
+        return;
+      }
+      clearAndAppend(
+        inspectSourceSelect,
+        validSources.map((s) =>
+          el('option', { value: s.source_id }, `${s.attachment_filename} (${s.physical_page_count} p.)`)
+        )
+      );
+      const chosen =
+        validSources.find((s) => s.source_id === preferredSourceId) ||
+        validSources.find((s) => s.source_id === state.inspect.sourceId) ||
+        validSources[0];
+      state.inspect.sourceId = chosen.source_id;
+      state.inspect.maxPages = chosen.physical_page_count || 1;
+      inspectSourceSelect.value = chosen.source_id;
+      state.inspect.pageNum = Math.min(Math.max(1, state.inspect.pageNum || 1), state.inspect.maxPages);
+      loadInspectorPage(state.inspect.sourceId, state.inspect.pageNum);
+    }
+
+    function renderInspectorEmpty(msg) {
+      clearAndAppend(document.getElementById('inspect-page-badges'), []);
+      clearAndAppend(document.getElementById('inspect-extracted-list'), [el('p', {}, msg)]);
+      clearAndAppend(document.getElementById('inspect-stored-list'), [el('p', {}, msg)]);
+      clearAndAppend(pdfOverlayLayer, []);
+      pdfPageImg.removeAttribute('src');
+      document.getElementById('pdf-stage-caption').textContent = '';
+      document.getElementById('inspect-extracted-count').textContent = '0';
+      document.getElementById('inspect-stored-count').textContent = '0';
+    }
+
+    async function openPageInInspector(sourceId, pageNum, preselect = null) {
+      const tabBtn = document.getElementById('tab-inspector');
+      activateTab(tabBtn);
+      state.inspect.sourceId = sourceId;
+      state.inspect.pageNum = pageNum;
+      inspectSourceSelect.value = sourceId;
+      await loadInspectorPage(sourceId, pageNum, preselect);
+    }
+
+    async function loadInspectorPage(sourceId, pageNum, preselect = null) {
+      if (!sourceId) return;
+      const srcObj = (state.sources || []).find((s) => s.source_id === sourceId);
+      const maxPages = srcObj ? (srcObj.physical_page_count || 1) : (state.inspect.maxPages || 1);
+      const safePage = Math.min(Math.max(1, Number(pageNum) || 1), maxPages);
+
+      state.inspect.sourceId = sourceId;
+      state.inspect.pageNum = safePage;
+      state.inspect.maxPages = maxPages;
+      state.inspect.selectedKind = null;
+      state.inspect.selectedId = null;
+      state.inspect.activeBoxes = [];
+      state.inspect.activeLabel = '';
+
+      inspectPageInput.value = String(safePage);
+      inspectPageInput.max = String(maxPages);
+      document.getElementById('inspect-page-total').textContent = `of ${maxPages}`;
+      document.getElementById('inspect-prev-btn').disabled = safePage <= 1;
+      document.getElementById('inspect-next-btn').disabled = safePage >= maxPages;
+      document.getElementById('inspect-bbox-readout').textContent = 'Loading page...';
+
+      pdfPageImg.alt = `Original PDF page ${safePage} of ${srcObj ? srcObj.attachment_filename : sourceId}`;
+      pdfPageImg.src = `/api/sources/${sourceId}/pages/${safePage}/image`;
+
+      try {
+        const data = await fetchJson(`/api/sources/${sourceId}/pages/${safePage}/inspect`);
+        state.inspect.data = data;
+        if (data.source && data.source.physical_page_count) {
+          state.inspect.maxPages = data.source.physical_page_count;
+          document.getElementById('inspect-page-total').textContent = `of ${state.inspect.maxPages}`;
+          inspectPageInput.max = String(state.inspect.maxPages);
+          document.getElementById('inspect-next-btn').disabled = safePage >= state.inspect.maxPages;
+        }
+        renderInspectorData(data);
+        if (preselect) {
+          selectInspectorItem(preselect.kind, preselect.id, true);
+        }
+      } catch (err) {
+        renderInspectorEmpty(`Failed to load page ${safePage}: ${err.message}`);
+        setStatus(`Inspector error: ${err.message}`);
+      }
+    }
+
+    function applyPdfZoom() {
+      const val = inspectZoomSelect.value;
+      const stage = document.getElementById('pdf-stage');
+      if (val === 'fit') {
+        stage.style.width = '100%';
+        pdfPageImg.style.width = '100%';
+      } else {
+        stage.style.width = `${val}%`;
+        pdfPageImg.style.width = '100%';
+      }
+    }
+
+    function parseMarkdownPipeTable(lines) {
+      const parseRow = (line) => {
+        let trimmed = line.trim();
+        if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+        if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
+        return trimmed.split('|').map((c) => c.trim());
+      };
+      if (lines.length < 2) return null;
+      const headers = parseRow(lines[0]);
+      const sepCells = parseRow(lines[1]);
+      const isSep = sepCells.length >= 1 && sepCells.every((c) => /^:?-{2,}:?$/.test(c));
+      if (!isSep) return null;
+      const rows = lines.slice(2).map(parseRow);
+      return { headers, rows };
+    }
+
+    function buildHtmlDataTable(headers, rows) {
+      const wrap = el('div', { class: 'mini-table-wrap' });
+      const tbl = el('table', { class: 'mini-data-table' });
+      const thead = el('thead');
+      const hTr = el('tr');
+      const colCount = Math.max(headers.length, ...rows.map((r) => r.length), 1);
+      for (let i = 0; i < colCount; i += 1) {
+        const hText = (headers[i] || '').trim() || `Col ${i + 1}`;
+        hTr.append(el('th', { scope: 'col' }, hText));
+      }
+      thead.append(hTr);
+      const tbody = el('tbody');
+      rows.forEach((r) => {
+        const tr = el('tr');
+        for (let i = 0; i < colCount; i += 1) {
+          tr.append(el('td', {}, (r[i] ?? '').trim() || '—'));
+        }
+        tbody.append(tr);
+      });
+      tbl.append(thead, tbody);
+      wrap.append(tbl);
+      return wrap;
+    }
+
+    function renderReadableTextBody(rawText) {
+      const frag = document.createDocumentFragment();
+      const text = String(rawText || '').trim();
+      if (!text) return frag;
+
+      const lines = text.split(/\r?\n/);
+      let startIdx = 0;
+      const secMatch = lines[0].match(/^\[Section:\s*(.+?)\]\s*$/i);
+      if (secMatch) {
+        frag.append(el('div', { class: 'chunk-section-tag' }, `Section: ${secMatch[1].trim()}`));
+        startIdx = 1;
+      }
+
+      const bodyLines = lines.slice(startIdx);
+      let i = 0;
+      let textBuf = [];
+      const flushText = () => {
+        const block = textBuf.join('\n').trim();
+        if (block) frag.append(el('div', { class: 'inspect-text-preview' }, block));
+        textBuf = [];
+      };
+
+      while (i < bodyLines.length) {
+        if (bodyLines[i].trim().startsWith('|')) {
+          const tableLines = [];
+          while (i < bodyLines.length && bodyLines[i].trim().startsWith('|')) {
+            tableLines.push(bodyLines[i]);
+            i += 1;
+          }
+          const parsed = parseMarkdownPipeTable(tableLines);
+          if (parsed) {
+            flushText();
+            frag.append(buildHtmlDataTable(parsed.headers, parsed.rows));
+          } else {
+            textBuf.push(...tableLines);
+          }
+        } else {
+          textBuf.push(bodyLines[i]);
+          i += 1;
+        }
+      }
+      flushText();
+      return frag;
+    }
+
+    function renderInspectorData(data) {
+      const pm = data.page_manifest || {};
+      const badges = [];
+      if (pm.page_type) badges.push(makeBadge(`type: ${pm.page_type}`, 'neutral'));
+      if (pm.selected_tool) badges.push(makeBadge(`tool: ${pm.selected_tool}`, 'neutral'));
+      if (pm.status) {
+        const stVar = pm.status === 'completed' ? 'ok' : (pm.status === 'failed' || pm.status === 'needs_review' ? 'err' : 'warn');
+        badges.push(makeBadge(`status: ${pm.status}`, stVar));
+      }
+      if (pm.confidence != null) badges.push(makeBadge(`conf: ${Number(pm.confidence).toFixed(2)}`, 'neutral'));
+      if (pm.escalated_to_vlm) badges.push(makeBadge('VLM escalated', 'warn'));
+      clearAndAppend(document.getElementById('inspect-page-badges'), badges);
+
+      const units = data.extracted_units || [];
+      const tables = data.structured_tables || [];
+      const chunks = data.stored_chunks || [];
+
+      document.getElementById('inspect-extracted-count').textContent = `${units.length} unit(s), ${tables.length} table(s)`;
+      document.getElementById('inspect-stored-count').textContent = `${chunks.length} chunk(s)`;
+      document.getElementById('pdf-stage-caption').textContent =
+        `${data.source.attachment_filename} — Page ${state.inspect.pageNum} | native_chars=${pm.native_text_chars ?? 0}, vectors=${pm.vector_drawing_count ?? 0}, rot=${pm.orientation_angle ?? 0}°`;
+      document.getElementById('inspect-bbox-readout').textContent = 'Click any Extracted or Stored item to highlight';
+
+      const extNodes = [];
+      tables.forEach((tbl, idx) => {
+        const btn = el('button', {
+          type: 'button',
+          class: 'inspect-item-btn',
+          'data-kind': 'table',
+          'data-id': tbl.table_id,
+          'aria-pressed': 'false',
+        });
+        const header = el('div', { class: 'inspect-card-meta' });
+        const left = el('div', { class: 'inspect-meta-left' });
+        left.append(
+          makeBadge(`Table #${idx + 1}`, 'warn'),
+          el('span', { style: 'font-weight:600;color:#334155;' }, `${tbl.row_count} rows × ${tbl.col_count} cols`),
+          makeBadge(tbl.norm_box ? 'bbox ready' : 'no bbox', tbl.norm_box ? 'ok' : 'neutral')
+        );
+        header.append(left, el('span', { class: 'inspect-meta-right', title: tbl.table_id }, tbl.table_id.slice(0, 8)));
+        btn.append(header);
+        if (tbl.table_title) btn.append(el('div', { class: 'chunk-section-tag' }, tbl.table_title));
+        if ((tbl.flattened_headers || []).length || (tbl.rows_json || []).length) {
+          btn.append(buildHtmlDataTable(tbl.flattened_headers || [], tbl.rows_json || []));
+        } else {
+          btn.append(renderReadableTextBody(tbl.markdown_text));
+        }
+        btn.addEventListener('click', () => selectInspectorItem('table', tbl.table_id, true));
+        extNodes.push(btn);
+      });
+
+      units.forEach((u, idx) => {
+        const btn = el('button', {
+          type: 'button',
+          class: 'inspect-item-btn',
+          'data-kind': 'unit',
+          'data-id': u.unit_id,
+          'aria-pressed': 'false',
+        });
+        const header = el('div', { class: 'inspect-card-meta' });
+        const left = el('div', { class: 'inspect-meta-left' });
+        left.append(
+          makeBadge(`#${idx + 1} ${u.unit_type}`, u.unit_type === 'heading' ? 'ok' : 'neutral'),
+          el('span', { style: 'color:var(--muted);' }, `${u.extractor}${u.confidence != null ? ` · conf ${Number(u.confidence).toFixed(2)}` : ''}`)
+        );
+        if (!u.norm_box) left.append(makeBadge('no bbox', 'warn'));
+        header.append(left, el('span', { class: 'inspect-meta-right', title: u.unit_id }, u.unit_id.slice(0, 8)));
+        btn.append(header);
+        if (u.heading_path) {
+          btn.append(el('div', { class: 'chunk-section-tag' }, `Heading: ${u.heading_path}`));
+        }
+        btn.append(el('div', { class: 'inspect-text-preview' }, u.content_text));
+        btn.addEventListener('click', () => selectInspectorItem('unit', u.unit_id, true));
+        extNodes.push(btn);
+      });
+
+      if (!extNodes.length) {
+        extNodes.push(el('p', {}, 'No extracted_units or structured_tables found for this page.'));
+      }
+      clearAndAppend(document.getElementById('inspect-extracted-list'), extNodes);
+
+      const storedNodes = chunks.map((ch, idx) => {
+        const btn = el('button', {
+          type: 'button',
+          class: 'inspect-item-btn',
+          'data-kind': 'chunk',
+          'data-id': ch.chunk_id,
+          'aria-pressed': 'false',
+        });
+        const header = el('div', { class: 'inspect-card-meta' });
+        const left = el('div', { class: 'inspect-meta-left' });
+        const isTableChunk = ch.chunk_type === 'table_row_group';
+        const indexStatusOk = ch.has_embedding && ch.has_tsv;
+        left.append(
+          makeBadge(`Chunk #${idx + 1} · ${isTableChunk ? 'Table Row Group' : ch.chunk_type}`, isTableChunk ? 'warn' : 'neutral'),
+          el('span', { style: 'color:#334155;font-weight:600;' }, `${ch.token_count} tok`),
+          makeBadge(indexStatusOk ? 'Indexed (Vec+TSV)' : 'Incomplete Index', indexStatusOk ? 'ok' : 'err')
+        );
+        if ((ch.norm_boxes || []).length) {
+          left.append(makeBadge(`${ch.norm_boxes.length} bbox`, 'ok'));
+        }
+        header.append(left, el('span', { class: 'inspect-meta-right', title: ch.chunk_id }, ch.chunk_id.slice(0, 8)));
+        btn.append(header);
+        btn.append(renderReadableTextBody(ch.content_text));
+        btn.addEventListener('click', () => selectInspectorItem('chunk', ch.chunk_id, true));
+        return btn;
+      });
+      if (!storedNodes.length) {
+        storedNodes.push(el('p', {}, 'No stored chunks found in PostgreSQL for this page.'));
+      }
+      clearAndAppend(document.getElementById('inspect-stored-list'), storedNodes);
+
+      renderPdfOverlays();
+    }
+
+    function selectInspectorItem(kind, id, scrollToPdf = true) {
+      const data = state.inspect.data;
+      if (!data) return;
+
+      state.inspect.selectedKind = kind;
+      state.inspect.selectedId = id;
+      let activeBoxes = [];
+      let label = '';
+      let readout = '';
+      const linkedExtKeys = new Set();
+      const linkedChunkIds = new Set();
+
+      if (kind === 'unit') {
+        const u = (data.extracted_units || []).find((x) => x.unit_id === id);
+        if (u) {
+          label = `${u.unit_type} | ${u.extractor}`;
+          if (u.norm_box) {
+            activeBoxes = [u.norm_box];
+            const b = u.bbox_json || {};
+            readout = `${label} | ${b.coord_space || ''}: [${Math.round(b.x0 || 0)}, ${Math.round(b.y0 || 0)}, ${Math.round(b.x1 || 0)}, ${Math.round(b.y1 || 0)}]`;
+          } else {
+            readout = `${label} | no bounding box stored`;
+          }
+          for (const ch of data.stored_chunks || []) {
+            if ((ch.linked_unit_ids || []).includes(id)) linkedChunkIds.add(ch.chunk_id);
+          }
+        }
+      } else if (kind === 'table') {
+        const t = (data.structured_tables || []).find((x) => x.table_id === id);
+        if (t) {
+          label = `table ${t.row_count}x${t.col_count}`;
+          activeBoxes = t.norm_box ? [{ ...t.norm_box, ref_id: id }] : [];
+          for (const ch of data.stored_chunks || []) {
+            if (ch.parent_table_id === id) {
+              linkedChunkIds.add(ch.chunk_id);
+              for (const uid of ch.linked_unit_ids || []) {
+                linkedExtKeys.add(`unit:${uid}`);
+                const lu = (data.extracted_units || []).find((u) => u.unit_id === uid);
+                if (lu && lu.norm_box && !activeBoxes.some((b) => b.ref_id === uid)) {
+                  activeBoxes.push({ ...lu.norm_box, ref_id: uid });
+                }
+              }
+            }
+          }
+          if (t.norm_box) {
+            readout = `${label} | normalized bbox [${t.norm_box.x0.toFixed(3)}, ${t.norm_box.y0.toFixed(3)}, ${t.norm_box.x1.toFixed(3)}, ${t.norm_box.y1.toFixed(3)}]`;
+          } else if (activeBoxes.length) {
+            readout = `${label} | highlighting ${activeBoxes.length} linked header box(es)`;
+          } else {
+            readout = `${label} | table bbox not in cache`;
+          }
+        }
+      } else if (kind === 'chunk') {
+        const ch = (data.stored_chunks || []).find((x) => x.chunk_id === id);
+        if (ch) {
+          label = `chunk | ${ch.chunk_type} (${ch.token_count} tok)`;
+          activeBoxes = ch.norm_boxes || [];
+          readout = activeBoxes.length
+            ? `${label} | highlighting ${activeBoxes.length} linked source block(s)`
+            : `${label} | no source bounding box linked`;
+          for (const uid of ch.linked_unit_ids || []) linkedExtKeys.add(`unit:${uid}`);
+          if (ch.parent_table_id) linkedExtKeys.add(`table:${ch.parent_table_id}`);
+        }
+      }
+
+      state.inspect.activeBoxes = activeBoxes;
+      state.inspect.activeLabel = label;
+      document.getElementById('inspect-bbox-readout').textContent = readout;
+
+      for (const btn of document.querySelectorAll('.inspect-item-btn')) {
+        const bKind = btn.getAttribute('data-kind');
+        const bId = btn.getAttribute('data-id');
+        const isSelf = bKind === kind && bId === id;
+        const isLinked =
+          (bKind === 'chunk' && linkedChunkIds.has(bId)) ||
+          (bKind !== 'chunk' && linkedExtKeys.has(`${bKind}:${bId}`));
+        btn.setAttribute('aria-pressed', isSelf ? 'true' : 'false');
+        btn.classList.toggle('is-linked', !isSelf && isLinked);
+        if (isLinked && kind === 'chunk' && bKind === 'unit') {
+          btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }
+      }
+
+      renderPdfOverlays(scrollToPdf);
+    }
+
+    function renderPdfOverlays(scrollFirstIntoView = false) {
+      const data = state.inspect.data;
+      if (!data) {
+        clearAndAppend(pdfOverlayLayer, []);
+        return;
+      }
+      const nodes = [];
+      if (inspectShowAllBoxes.checked) {
+        (data.structured_tables || []).forEach((t, idx) => {
+          if (!t.norm_box) return;
+          const b = t.norm_box;
+          const boxBtn = el('button', {
+            type: 'button',
+            class: 'pdf-bbox-ambient',
+            'aria-label': `Select extracted table #${idx + 1}`,
+            style: `left:${(b.x0 * 100).toFixed(3)}%;top:${(b.y0 * 100).toFixed(3)}%;width:${Math.max(0.5, (b.x1 - b.x0) * 100).toFixed(3)}%;height:${Math.max(0.5, (b.y1 - b.y0) * 100).toFixed(3)}%;`,
+          });
+          boxBtn.addEventListener('click', () => {
+            selectInspectorItem('table', t.table_id, false);
+            const target = document.querySelector(`.inspect-item-btn[data-kind="table"][data-id="${t.table_id}"]`);
+            if (target) target.scrollIntoView({ block: 'nearest' });
+          });
+          nodes.push(boxBtn);
+        });
+        (data.extracted_units || []).forEach((u, idx) => {
+          if (!u.norm_box) return;
+          const b = u.norm_box;
+          const boxBtn = el('button', {
+            type: 'button',
+            class: 'pdf-bbox-ambient',
+            'aria-label': `Select extracted ${u.unit_type} #${idx + 1}`,
+            style: `left:${(b.x0 * 100).toFixed(3)}%;top:${(b.y0 * 100).toFixed(3)}%;width:${Math.max(0.5, (b.x1 - b.x0) * 100).toFixed(3)}%;height:${Math.max(0.5, (b.y1 - b.y0) * 100).toFixed(3)}%;`,
+          });
+          boxBtn.addEventListener('click', () => {
+            selectInspectorItem('unit', u.unit_id, false);
+            const target = document.querySelector(`.inspect-item-btn[data-kind="unit"][data-id="${u.unit_id}"]`);
+            if (target) target.scrollIntoView({ block: 'nearest' });
+          });
+          nodes.push(boxBtn);
+        });
+      }
+
+      let firstHighlight = null;
+      (state.inspect.activeBoxes || []).forEach((b, idx) => {
+        const hl = el('div', {
+          class: 'pdf-bbox-active',
+          'aria-hidden': 'true',
+          style: `left:${(b.x0 * 100).toFixed(3)}%;top:${(b.y0 * 100).toFixed(3)}%;width:${Math.max(0.8, (b.x1 - b.x0) * 100).toFixed(3)}%;height:${Math.max(0.8, (b.y1 - b.y0) * 100).toFixed(3)}%;`,
+        });
+        if (idx === 0 && state.inspect.activeLabel) {
+          hl.append(el('span', { class: 'pdf-bbox-label' }, state.inspect.activeLabel));
+        }
+        if (!firstHighlight) firstHighlight = hl;
+        nodes.push(hl);
+      });
+
+      clearAndAppend(pdfOverlayLayer, nodes);
+      if (scrollFirstIntoView && firstHighlight) {
+        firstHighlight.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+      }
+    }
+
+    inspectSourceSelect.addEventListener('change', () => {
+      if (inspectSourceSelect.value) loadInspectorPage(inspectSourceSelect.value, 1);
+    });
+    document.getElementById('inspect-nav-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (state.inspect.sourceId) loadInspectorPage(state.inspect.sourceId, inspectPageInput.value);
+    });
+    document.getElementById('inspect-prev-btn').addEventListener('click', () => {
+      if (state.inspect.sourceId && state.inspect.pageNum > 1) {
+        loadInspectorPage(state.inspect.sourceId, state.inspect.pageNum - 1);
+      }
+    });
+    document.getElementById('inspect-next-btn').addEventListener('click', () => {
+      if (state.inspect.sourceId && state.inspect.pageNum < state.inspect.maxPages) {
+        loadInspectorPage(state.inspect.sourceId, state.inspect.pageNum + 1);
+      }
+    });
+    inspectZoomSelect.addEventListener('change', applyPdfZoom);
+    inspectShowAllBoxes.addEventListener('change', () => renderPdfOverlays(false));
   </script>
 </body>
 </html>

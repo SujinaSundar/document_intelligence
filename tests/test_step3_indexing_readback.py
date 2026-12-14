@@ -304,3 +304,69 @@ def test_index_metadata_mismatch_rejected_and_hybrid_search_plus_restart_readbac
         assert len(report.source_reports) == 2
         assert all(sr.sha256_match and sr.page_count_match and sr.chunk_parity_match for sr in report.source_reports)
         assert report.email_chunk_count >= 2
+
+
+def test_spatial_heading_to_table_context_linking_and_token_limit() -> None:
+    """Verify table_row_group chunks spatially inherit above-table headings/banners and link their unit_ids."""
+    banner_uid = uuid4()
+    heading_uid = uuid4()
+    below_uid = uuid4()
+    table_id = uuid4()
+    source_id = uuid4()
+    thread_id = uuid4()
+
+    units = [
+        {
+            "unit_id": banner_uid,
+            "physical_page_num": 5,
+            "unit_type": "text",
+            "content_text": "Annual Financial Statements 2024-25",
+            "bbox_json": {"x0": 40, "y0": 20, "x1": 500, "y1": 55, "coord_space": "norm_1000", "width": 1000, "height": 1000},
+        },
+        {
+            "unit_id": heading_uid,
+            "physical_page_num": 5,
+            "unit_type": "heading",
+            "content_text": "Consolidated Statement of Comprehensive Net Expenditure",
+            "bbox_json": {"x0": 40, "y0": 95, "x1": 900, "y1": 145, "coord_space": "norm_1000", "width": 1000, "height": 1000},
+        },
+        {
+            "unit_id": below_uid,
+            "physical_page_num": 5,
+            "unit_type": "heading",
+            "content_text": "Following Section Below Table",
+            "bbox_json": {"x0": 40, "y0": 810, "x1": 600, "y1": 850, "coord_space": "norm_1000", "width": 1000, "height": 1000},
+        },
+    ]
+    tables = [
+        {
+            "table_id": table_id,
+            "physical_page_num": 5,
+            "table_title": None,
+            "detected_unit": "£m",
+            "flattened_headers": ["Line Item", "2024-25", "2023-24 (Restated)"],
+            "rows_json": [
+                ["Net Expenditure After Tax", "33,286", "38,434"],
+                ["Administration Costs", "412", "398"],
+            ],
+            "bbox_json": {"x0": 40, "y0": 170, "x1": 940, "y1": 750, "coord_space": "norm_1000", "width": 1000, "height": 1000},
+        }
+    ]
+
+    chunker = BGEChunker()
+    t_chunks = chunker.chunk_structured_tables(
+        tables,
+        thread_id=thread_id,
+        source_id=source_id,
+        attachment_filename="accounts.pdf",
+        units=units,
+    )
+    assert len(t_chunks) == 1
+    ch = t_chunks[0]
+    assert ch.token_count <= 420
+    assert ch.content_text.startswith("[Section: Annual Financial Statements 2024-25 > Consolidated Statement of Comprehensive Net Expenditure]\n")
+    assert "Consolidated Statement of Comprehensive Net Expenditure" in ch.content_text
+    assert "Following Section Below Table" not in ch.content_text
+    assert ch.metadata_json["heading_path"] == "Annual Financial Statements 2024-25 > Consolidated Statement of Comprehensive Net Expenditure"
+    assert ch.metadata_json["unit_ids"] == [str(banner_uid), str(heading_uid)]
+

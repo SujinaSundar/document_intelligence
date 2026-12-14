@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+from typing import Any, Iterable
+
 import cv2
 import numpy as np
 from pydantic import BaseModel, Field
@@ -28,6 +31,18 @@ _PLACEHOLDER_PREFIXES = (
     "[uncovered graphic",
     "[figure region",
 )
+_GENERIC_HEADER_RE = re.compile(
+    r"^(?:col(?:umn)?[\s_-]*\d+|unnamed(?::\s*\d+)?)$",
+    re.IGNORECASE,
+)
+_DEGENERATE_EMPTY_CELLS = {"", "-", "–", "—"}
+_SHORT_NUMERIC_OR_AXIS_RE = re.compile(
+    r"^(?:[$£€]?\s*-?\d[\d,]*(?:\.\d+)?%?|"
+    r"\d{1,4}[-/]\w{2,4}[-/]\d{2,4}|\d{1,2}/\d{1,2}/\d{2,4}|"
+    r"(?:total|fy|q[1-4])\s*[:\-\d]*|"
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b[\w\s,.-]*)$",
+    re.IGNORECASE,
+)
 
 
 def _is_placeholder_text(text: str) -> bool:
@@ -35,10 +50,110 @@ def _is_placeholder_text(text: str) -> bool:
     return any(low.startswith(p) for p in _PLACEHOLDER_PREFIXES)
 
 
+def _field(obj: Any, name: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def detect_table_or_chart_anomalies(
+    tables: Iterable[Any],
+    units: Iterable[Any],
+    profile: Any = None,
+) -> list[str]:
+    """Detect degenerate flattened/sparse tables or high-vector chart axis fragments (works on models or DB dicts)."""
+    anomalies: list[str] = []
+    table_list = list(tables or [])
+    unit_list = list(units or [])
+
+    for idx, tbl in enumerate(table_list):
+        headers = list(_field(tbl, "flattened_headers", None) or [])
+        rows = list(_field(tbl, "rows_json", None) or [])
+        inferred_cols = len(headers) if headers else max((len(r) for r in rows), default=0)
+        col_count = int(_field(tbl, "col_count", None) or inferred_cols)
+        row_count = max(int(_field(tbl, "row_count", None) or 0), len(rows))
+
+        # Rule 1: Flattened chart axis/label list (<= 1 column with >= 3 rows)
+        if col_count <= 1 and row_count >= 3:
+            anomalies.append(f"degenerate_1col_table:table_{idx} ({row_count}x{col_count})")
+            continue
+
+        # Rule 2: >= 40% empty/— cells combined with generic auto-generated or blank headers
+        total_cells = sum(len(r) for r in rows)
+        if total_cells > 0 and headers:
+            empty_cells = sum(
+                1
+                for r in rows
+                for cell in r
+                if str(cell if cell is not None else "").strip() in _DEGENERATE_EMPTY_CELLS
+            )
+            empty_ratio = empty_cells / total_cells
+            explicit_col_headers = sum(
+                1 for h in headers if _GENERIC_HEADER_RE.match(str(h or "").strip())
+            )
+            blank_or_generic = sum(
+                1
+                for h in headers
+                if not str(h or "").strip() or _GENERIC_HEADER_RE.match(str(h or "").strip())
+            )
+            has_generic_headers = explicit_col_headers >= 1 or (
+                len(headers) >= 2 and (blank_or_generic >= 2 or (blank_or_generic / len(headers)) >= 0.30)
+            )
+            if empty_ratio >= 0.40 and has_generic_headers:
+                anomalies.append(
+                    f"sparse_generic_header_table:table_{idx} (empty={empty_ratio:.0%}, generic_headers={blank_or_generic}/{len(headers)})"
+                )
+
+    # Rule 3: High-vector figure/chart region with unstructured axis/label fragments
+    vector_count = int(_field(profile, "vector_drawing_count", 0) or 0)
+    page_type = str(_field(profile, "page_type", "") or "").lower()
+    has_chart_unit = any(
+        str(_field(u, "unit_type", "")).lower() in {"figure", "chart"} for u in unit_list
+    )
+    high_vector = (
+        vector_count >= 100
+        or (page_type in {"vector_outlined", "hybrid"} and vector_count >= 50)
+        or has_chart_unit
+    )
+    if high_vector:
+        fragment_hits = 0
+        for u in unit_list:
+            utype = str(_field(u, "unit_type", "")).lower()
+            txt = str(_field(u, "content_text", "") or "").strip()
+            if not txt:
+                continue
+            if utype in {"figure", "chart"} or _is_placeholder_text(txt):
+                fragment_hits += 1
+                continue
+            if len(txt) <= 40:
+                if _SHORT_NUMERIC_OR_AXIS_RE.match(txt) or (
+                    len(txt) <= 24 and (any(ch.isdigit() for ch in txt) or "%" in txt)
+                ):
+                    fragment_hits += 1
+        if fragment_hits >= 4 or (has_chart_unit and fragment_hits >= 2):
+            anomalies.append(
+                f"high_vector_chart_fragments (vectors={vector_count}, fragments={fragment_hits})"
+            )
+
+    return anomalies
+
+
+def has_degenerate_table_or_chart_anomaly(
+    tables: Iterable[Any],
+    units: Iterable[Any],
+    profile: Any = None,
+) -> bool:
+    """Return True when extracted tables/units indicate a flattened chart or degenerate sparse table."""
+    return bool(detect_table_or_chart_anomalies(tables, units, profile=profile))
+
+
 def evaluate_page_completeness(
     result: PageExtractionResult,
     png_bytes: bytes,
     settings: Settings | None = None,
+    profile: Any = None,
 ) -> CompletenessReport:
     """Validate extraction completeness against the 300-DPI PNG ink mask and table invariants."""
     cfg = settings or get_settings()
@@ -152,7 +267,15 @@ def evaluate_page_completeness(
     ):
         reasons.append("sparse_text_high_ink")
 
-    # (c) Table integrity anomalies
+    # (c) Table integrity anomalies + chart/degenerate-table escalation gate
+    if result.extractor != "vision_llm":
+        degenerate_anomalies = detect_table_or_chart_anomalies(
+            result.tables, result.units, profile=profile
+        )
+        for anom in degenerate_anomalies:
+            if anom not in table_anomalies:
+                table_anomalies.append(anom)
+
     if table_anomalies:
         reasons.append("table_anomaly")
 

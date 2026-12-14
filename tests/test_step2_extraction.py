@@ -914,3 +914,160 @@ def test_vision_schema_normalizes_list_heading_path_and_nested_bbox_norm() -> No
     assert page_res.units[0].bbox_json.to_image_px(1000, 1000) == (130, 48, 463, 464)
     assert page_res.tables[0].bbox_json is not None
     assert page_res.tables[0].bbox_json.to_image_px(1000, 1000) == (50, 200, 950, 700)
+
+
+def test_degenerate_table_and_chart_anomaly_escalation_gate(tmp_path: Path) -> None:
+    """Verify generic 7x1, sparse Col N, and high-vector chart fragment anomalies trigger escalation."""
+    from src.extraction.completeness import (
+        detect_table_or_chart_anomalies,
+        has_degenerate_table_or_chart_anomaly,
+    )
+    from src.extraction.extractors.vision_llm import _VISION_PROMPT
+    from src.extraction.page_profiler import PageProfile
+
+    # Prompt instructs Vision LLM to extract charts as structured (category / x_axis, series_name, value) tables
+    assert "category" in _VISION_PROMPT
+    assert "series_name" in _VISION_PROMPT
+    assert "value" in _VISION_PROMPT
+
+    # Minimal clean white PNG with ink bar so completeness evaluates normally
+    img = Image.new("RGB", (400, 400), "white")
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([30, 40, 360, 200], fill="black")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    clean_tbl = ExtractedTable(
+        flattened_headers=["Plan", "Monthly Fee", "Annual Fee"],
+        rows_json=[["Standard", "$1,200", "$13,200"], ["Enterprise", "$2,850", "$31,200"]],
+        row_count=2,
+        col_count=3,
+        bbox_json=BBox(x0=30, y0=40, x1=360, y1=200, coord_space="image_px", width=400, height=400),
+        confidence=0.98,
+        extractor="docling_table",
+    )
+    assert has_degenerate_table_or_chart_anomaly([clean_tbl], [], None) is False
+
+    # 1. Degenerate 7x1 flattened chart axis table
+    flat_chart_tbl = ExtractedTable(
+        flattened_headers=["30%"],
+        rows_json=[
+            ["25.7% 25% 23.5%"],
+            ["20% 18.8% 18.2%"],
+            ["15% 13.9%"],
+            ["10%"],
+            ["5%"],
+            ["0%"],
+            ["31-Mar-21 31-Mar-22 31-Mar-23 31-Mar-24 31-Mar-25"],
+        ],
+        row_count=7,
+        col_count=1,
+        bbox_json=BBox(x0=30, y0=40, x1=360, y1=200, coord_space="image_px", width=400, height=400),
+        confidence=0.98,
+        extractor="docling_table",
+    )
+    assert has_degenerate_table_or_chart_anomaly([flat_chart_tbl], [], None) is True
+    reasons_1col = detect_table_or_chart_anomalies([flat_chart_tbl], [], None)
+    assert any("degenerate_1col_table" in r for r in reasons_1col)
+
+    flat_res = PageExtractionResult(
+        physical_page_num=1,
+        extractor="docling_table",
+        extractor_version="docling-test",
+        units=[],
+        tables=[flat_chart_tbl],
+        mean_confidence=0.98,
+    )
+    rep_flat = evaluate_page_completeness(flat_res, png_bytes)
+    assert rep_flat.needs_escalation is True
+    assert "table_anomaly" in rep_flat.reasons
+
+    # 2. Sparse table (>= 40% empty/— cells) combined with generic auto-generated headers (Col 2, Col 3...)
+    sparse_col_tbl = ExtractedTable(
+        flattened_headers=["31-Mar-25", "Col 2", "Col 3", "Col 4"],
+        rows_json=[
+            ["Row A", "", "—", "68.1"],
+            ["Row B", "—", "", ""],
+            ["Row C", "", "—", "69.5"],
+        ],
+        row_count=3,
+        col_count=4,
+        bbox_json=BBox(x0=30, y0=40, x1=360, y1=200, coord_space="image_px", width=400, height=400),
+        confidence=0.97,
+        extractor="docling_table",
+    )
+    assert has_degenerate_table_or_chart_anomaly([sparse_col_tbl], [], None) is True
+    reasons_sparse = detect_table_or_chart_anomalies([sparse_col_tbl], [], None)
+    assert any("sparse_generic_header_table" in r for r in reasons_sparse)
+
+    sparse_res = PageExtractionResult(
+        physical_page_num=1,
+        extractor="docling_table",
+        extractor_version="docling-test",
+        units=[],
+        tables=[sparse_col_tbl],
+        mean_confidence=0.97,
+    )
+    rep_sparse = evaluate_page_completeness(sparse_res, png_bytes)
+    assert rep_sparse.needs_escalation is True
+    assert "table_anomaly" in rep_sparse.reasons
+
+    # 3. High-vector figure/chart region with unstructured axis/label fragments
+    vec_profile = PageProfile(
+        physical_page_num=1,
+        page_type="vector_outlined",
+        native_text_chars=0,
+        vector_drawing_count=850,
+        embedded_image_area_ratio=0.0,
+        text_column_count=0,
+        orientation_angle=0,
+        mixed_native_image=False,
+        has_table_signals=True,
+    )
+    frag_units = [
+        ExtractedUnit(unit_type="text", content_text="0%", extractor="docling_table"),
+        ExtractedUnit(unit_type="text", content_text="25%", extractor="docling_table"),
+        ExtractedUnit(unit_type="text", content_text="50%", extractor="docling_table"),
+        ExtractedUnit(unit_type="text", content_text="31-Mar-25", extractor="docling_table"),
+    ]
+    assert has_degenerate_table_or_chart_anomaly([], frag_units, vec_profile) is True
+    reasons_vec = detect_table_or_chart_anomalies([], frag_units, vec_profile)
+    assert any("high_vector_chart_fragments" in r for r in reasons_vec)
+
+    # 4. Vision LLM structured output (category, series_name, value) validates cleanly & is not re-flagged
+    vlm_chart_payload = {
+        "units": [
+            {
+                "unit_type": "chart",
+                "heading_path": "Workforce Turnover",
+                "content_text": "Turnover trend 2021-2025",
+                "bbox_norm": [50, 50, 950, 450],
+            }
+        ],
+        "tables": [
+            {
+                "table_title": "Core Turnover Trend",
+                "flattened_headers": ["category", "series_name", "value"],
+                "rows": [
+                    ["31-Mar-21", "Core Turnover", "25.7%"],
+                    ["31-Mar-25", "Core Turnover", "13.9%"],
+                ],
+                "detected_unit": "%",
+                "bbox_norm": [50, 460, 950, 900],
+            }
+        ],
+        "confidence": 0.95,
+    }
+    parsed_vlm = VisionPageSchema.model_validate(vlm_chart_payload)
+    assert parsed_vlm.tables[0].flattened_headers == ["category", "series_name", "value"]
+    vlm_page_res = VisionLLMExtractor._to_page_result(
+        parsed_vlm,
+        physical_page_num=1,
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+        img_w=400,
+        img_h=400,
+    )
+    assert has_degenerate_table_or_chart_anomaly(vlm_page_res.tables, vlm_page_res.units, vec_profile) is False
+

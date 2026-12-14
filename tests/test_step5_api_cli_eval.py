@@ -39,6 +39,10 @@ def test_fastapi_endpoints_and_ui_serving(tmp_path: Path) -> None:
         assert "2. Email Thread &amp; Directives" in html or "2. Email Thread & Directives" in html
         assert "3. Storage &amp; Readback" in html or "3. Storage & Readback" in html
         assert "4. Ask &amp; Verified Answers" in html or "4. Ask & Verified Answers" in html
+        assert "5. PDF Side-by-Side Inspector" in html
+        assert "Original PDF Source" in html
+        assert "Extracted Data" in html
+        assert "Stored Data (PostgreSQL Chunks)" in html
         assert "Answer All Email Questions" in html
         assert "Verify Readback" in html
         assert "unseen_procurement_thread.eml" not in html
@@ -152,6 +156,26 @@ def test_fastapi_endpoints_and_ui_serving(tmp_path: Path) -> None:
         tel_data = tel_resp.json()
         assert len(tel_data["stages"]) >= 2
         assert tel_data["totals"]["calls"] > 0
+
+        # 10. Side-by-side PDF page image & inspect endpoints
+        sid = status_data["sources"][0]["source_id"]
+        img_resp = client.get(f"/api/sources/{sid}/pages/1/image")
+        assert img_resp.status_code == 200
+        assert img_resp.headers["content-type"] == "image/png"
+        assert img_resp.content.startswith(b"\x89PNG")
+        assert int(img_resp.headers["x-image-width"]) > 0
+        assert int(img_resp.headers["x-image-height"]) > 0
+
+        insp_resp = client.get(f"/api/sources/{sid}/pages/1/inspect")
+        assert insp_resp.status_code == 200
+        insp = insp_resp.json()
+        assert insp["source"]["attachment_filename"] == "oc_901.pdf"
+        assert insp["page_manifest"]["physical_page_num"] == 1
+        assert len(insp["extracted_units"]) >= 1
+        assert insp["extracted_units"][0]["norm_box"] is not None
+        assert 0.0 <= insp["extracted_units"][0]["norm_box"]["x0"] <= 1.0
+        assert len(insp["stored_chunks"]) >= 1
+        assert len(insp["stored_chunks"][0]["norm_boxes"]) >= 1
 
 
 def test_cli_and_evaluate_on_unseen_fixture(tmp_path: Path, monkeypatch) -> None:
@@ -439,3 +463,211 @@ def test_cli_retry_needs_review_updates_only_failed_pages(tmp_path: Path, monkey
         rb = verify_readback(conn, tid)
         assert rb.passed is True
     get_settings.cache_clear()
+
+
+def test_cli_recheck_anomalies_dry_run_and_bypass_cache(tmp_path: Path, monkeypatch) -> None:
+    """Verify --recheck-anomalies --dry-run detects completed 7x1/sparse-Col tables, and non-dry-run bypasses stale cache."""
+    from src.db.repository import ingest_eml_payloads, verify_readback
+    from src.extraction.extractors.base import ExtractedTable, ExtractedUnit, PageExtractionResult
+    from src.extraction.extractors.vision_llm import VisionLLMExtractor
+    from src.extraction.router import ExtractionCache, auto_deskew_png
+    import httpx
+
+    monkeypatch.setenv("LOCAL_ONLY", "true")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:39991")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("RAW_ATTACHMENTS_DIR", str(tmp_path / "raw"))
+    monkeypatch.setenv("QUARANTINE_DIR", str(tmp_path / "quarantine"))
+    monkeypatch.setenv("EXTRACTION_CACHE_DIR", str(tmp_path / "cache"))
+    get_settings.cache_clear()
+
+    # Build a 3-page native digital PDF (all 3 pages initially ingest cleanly as status='completed')
+    doc = pymupdf.open()
+    for p_idx in range(1, 4):
+        doc.new_page(width=612, height=792).insert_textbox(
+            pymupdf.Rect(50, 50, 560, 220),
+            f"Section {p_idx}: Baseline report metrics for page {p_idx}.",
+            fontsize=12,
+        )
+    pdf_bytes = doc.tobytes()
+
+    uid = uuid4().hex[:8]
+    eml = EmailMessage()
+    eml["Message-ID"] = f"<recheck-{uid}@ops.example>"
+    eml["From"] = "Ops <ops@ops.example>"
+    eml["To"] = "Fin <fin@ops.example>"
+    eml["Subject"] = f"Anomaly Recheck {uid}"
+    eml["Date"] = "Fri, 12 Dec 2025 10:00:00 +0000"
+    eml.set_content("Review attached 3-page metrics PDF.")
+    eml.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename="anomaly_check.pdf")
+
+    cfg = get_settings()
+    apply_schema(settings=cfg)
+    with get_connection(cfg) as conn:
+        summary = ingest_eml_payloads(conn, [("recheck.eml", eml.as_bytes())], settings=cfg, resolve_thread=False)
+        tid = summary.thread_id
+        sid = summary.sources[0].source_id
+
+        # Seed structured_tables on completed pages:
+        # Page 1: clean multi-column table -> must stay untouched
+        # Page 2: degenerate 7x1 table -> must be flagged
+        # Page 3: sparse >=40% empty + generic Col 2/Col 3 headers -> must be flagged
+        seed_tables = [
+            (str(uuid4()), str(sid), 1, "Clean Pricing", '["Plan", "Monthly"]', '[["B", "$200"]]', "| Plan | Monthly |\n| --- | --- |\n| B | $200 |", 1, 2),
+            (str(uuid4()), str(sid), 2, "Chart Axis Dump", '["30%"]', '[["20%"], ["10%"], ["0%"]]', "| 30% |\n| --- |\n| 20% |", 3, 1),
+            (str(uuid4()), str(sid), 3, "Sparse Fragmented", '["Category", "Col 2", "Col 3"]', '[["Q1", "", "—"], ["Q2", "—", ""], ["Q3", "10", ""]]', "| Category | Col 2 | Col 3 |\n| --- | --- | --- |", 3, 3),
+        ]
+        for tid_tbl, s_id, pnum, title, hdrs, rjson, md, rc, cc in seed_tables:
+            conn.execute(
+                """
+                INSERT INTO structured_tables (
+                    table_id, source_id, physical_page_num, table_title,
+                    flattened_headers, rows_json, markdown_text, row_count, col_count, integrity_status
+                )
+                VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, 'valid')
+                """,
+                (tid_tbl, s_id, pnum, title, hdrs, rjson, md, rc, cc),
+            )
+        conn.execute("UPDATE page_manifest SET status = 'completed' WHERE source_id = %s", (str(sid),))
+        conn.commit()
+
+    # Pre-seed a STALE cache entry for Page 2 so we prove non-dry-run --recheck-anomalies bypasses it
+    monkeypatch.setenv("LOCAL_ONLY", "false")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-recheck-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    get_settings.cache_clear()
+
+    cfg_vlm = get_settings()
+    vlm_fp = VisionLLMExtractor(settings=cfg_vlm).cache_fingerprint()
+    cache = ExtractionCache(cfg_vlm.extraction_cache_dir)
+    doc_check = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    p2_raw = doc_check.load_page(1).get_pixmap(dpi=cfg_vlm.render_dpi, alpha=False).tobytes("png")
+    doc_check.close()
+    p2_desk, _, _, _ = auto_deskew_png(p2_raw, hint_orientation=0)
+    stale_res = PageExtractionResult(
+        physical_page_num=2,
+        extractor="vision_llm",
+        extractor_version="stale-test",
+        units=[ExtractedUnit(unit_type="text", content_text="STALE CACHED TEXT", extractor="vision_llm")],
+        tables=[],
+        mean_confidence=0.95,
+    )
+    cache.put(cache.png_input_hash(p2_desk), "vision_llm", vlm_fp, stale_res)
+
+    vlm_calls: list[int] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr("src.db.repository.time.sleep", lambda sec: sleeps.append(float(sec)))
+
+    def _mock_gemini_recheck(request: httpx.Request) -> httpx.Response:
+        call_num = len(vlm_calls) + 1
+        vlm_calls.append(call_num)
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "units": [
+                                                {
+                                                    "unit_type": "chart",
+                                                    "content_text": f"Fresh Vision Chart Summary Call {call_num}",
+                                                    "bbox_norm": [40, 40, 960, 450],
+                                                }
+                                            ],
+                                            "tables": [
+                                                {
+                                                    "table_title": f"Recovered Series Call {call_num}",
+                                                    "flattened_headers": ["category", "series_name", "value"],
+                                                    "rows": [["Q1", "Turnover", "18.2%"], ["Q2", "Turnover", "13.9%"]],
+                                                    "detected_unit": "%",
+                                                    "bbox_norm": [40, 460, 960, 920],
+                                                }
+                                            ],
+                                            "confidence": 0.95,
+                                        }
+                                    )
+                                }
+                            ]
+                        },
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 250, "candidatesTokenCount": 75},
+            },
+        )
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(_mock_gemini_recheck))
+    monkeypatch.setattr(
+        "src.db.repository.VisionLLMExtractor",
+        lambda settings=None, telemetry=None: VisionLLMExtractor(
+            settings=settings, telemetry=telemetry, http_client=mock_client
+        ),
+    )
+
+    runner = CliRunner()
+
+    # 1. --recheck-anomalies --dry-run must report [2, 3] + reasons without calling VLM or changing DB
+    dry_res = runner.invoke(
+        cli_app,
+        ["retry-needs-review", str(sid), "--recheck-anomalies", "--dry-run"],
+    )
+    assert dry_res.exit_code == 0, dry_res.output
+    dry_payload = json.loads(dry_res.output)
+    assert dry_payload["dry_run"] is True
+    assert dry_payload["recheck_anomalies"] is True
+    assert dry_payload["flagged_pages"] == [2, 3]
+    assert "2" in dry_payload["anomaly_reasons"] and "3" in dry_payload["anomaly_reasons"]
+    assert dry_payload["retried_pages"] == []
+    assert len(vlm_calls) == 0
+
+    with get_connection(get_settings()) as conn:
+        statuses_after_dry = [
+            r["status"]
+            for r in conn.execute(
+                "SELECT status FROM page_manifest WHERE source_id = %s ORDER BY physical_page_num",
+                (str(sid),),
+            ).fetchall()
+        ]
+        assert statuses_after_dry == ["completed", "completed", "completed"]
+
+    # 2. Live --recheck-anomalies bypasses stale cache for Pages 2 & 3, leaving Page 1 completed & untouched
+    live_res = runner.invoke(
+        cli_app,
+        ["retry-needs-review", str(sid), "--recheck-anomalies", "--delay-seconds", "1.25"],
+    )
+    assert live_res.exit_code == 0, live_res.output
+    live_payload = json.loads(live_res.output)
+    assert live_payload["dry_run"] is False
+    assert live_payload["flagged_pages"] == [2, 3]
+    assert live_payload["retried_pages"] == [2, 3]
+    assert live_payload["recovered_pages"] == [2, 3]
+    assert live_payload["still_needs_review"] == []
+    assert len(vlm_calls) == 2  # bypassed stale Page 2 cache
+    assert sleeps == [1.25]
+
+    with get_connection(get_settings()) as conn:
+        pm_final = conn.execute(
+            "SELECT physical_page_num, status, escalated_to_vlm FROM page_manifest WHERE source_id = %s ORDER BY physical_page_num",
+            (str(sid),),
+        ).fetchall()
+        assert [(r["physical_page_num"], r["status"], r["escalated_to_vlm"]) for r in pm_final] == [
+            (1, "completed", False),
+            (2, "escalated", True),
+            (3, "escalated", True),
+        ]
+        p2_text = " ".join(
+            r["content_text"]
+            for r in conn.execute(
+                "SELECT content_text FROM chunks WHERE source_id = %s AND physical_page_num = 2",
+                (str(sid),),
+            ).fetchall()
+        )
+        assert "Fresh Vision Chart Summary Call 1" in p2_text
+        assert "STALE CACHED TEXT" not in p2_text
+        assert verify_readback(conn, tid).passed is True
+    get_settings.cache_clear()
+
