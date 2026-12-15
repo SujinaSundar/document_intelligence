@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.metadata
 import io
 import re
+import threading
 from functools import lru_cache
 from typing import Any, Literal
 
@@ -31,16 +32,27 @@ DoclingMode = Literal["docling_fast", "docling_table"]
 MODE_FAST: DoclingMode = "docling_fast"
 MODE_TABLE: DoclingMode = "docling_table"
 _MODE_VERSIONS: dict[DoclingMode, str] = {
-    "docling_fast": "docling-fast-rapidocr-v1",
-    "docling_table": "docling-table-rapidocr-cv2-v1",
+    "docling_fast": "docling-fast-rapidocr-v3",
+    "docling_table": "docling-table-rapidocr-cv2-v3",
 }
+
+_NUMERIC_CELL_TOKEN_RE = re.compile(r"(?:\(\s*\d[\d,]*(?:\.\d+)?\s*\)|-?\d[\d,]*(?:\.\d+)?)")
+_SHORT_NUM_DASH_RE = re.compile(r"^(?:[$£€]?\s*(?:\(\s*\d[\d,]*(?:\.\d+)?\s*\)|-?\d[\d,]*(?:\.\d+)?)|[-–—]+)$")
 
 _FOOTNOTE_RE = re.compile(r"^(?:\*+|\[\d+\]|\d+[.)]\s+|note:|source:)", re.IGNORECASE)
 
 
-@lru_cache(maxsize=1)
+_OCR_THREAD_LOCAL = threading.local()
+_DOCLING_CONV_LOCK = threading.RLock()
+
+
 def _get_rapidocr() -> RapidOCR:
-    return RapidOCR()
+    """Return a thread-local RapidOCR instance so bounded OCR worker threads run safely in parallel."""
+    ocr = getattr(_OCR_THREAD_LOCAL, "instance", None)
+    if ocr is None:
+        ocr = RapidOCR()
+        _OCR_THREAD_LOCAL.instance = ocr
+    return ocr
 
 
 def _create_docling_converter(*, do_table_structure: bool) -> Any:
@@ -196,6 +208,28 @@ class DoclingLocalExtractor:
             else:
                 tables, table_boxes = [], []
 
+            # 2b. Pre-table surgical strip recovery: catch dropped dense lines / garbled tokens
+            # before grouping borderless shaded tables or prose units.
+            ocr_items = self._recover_missing_ocr_items(
+                img=img,
+                gray=gray,
+                ocr=ocr,
+                ocr_items=ocr_items,
+                table_boxes=table_boxes,
+                img_w=img_w,
+                img_h=img_h,
+                conf_threshold=self.settings.unit_outlier_confidence_threshold,
+            )
+
+            # 2c. For borderless/row-shaded tables (e.g. left label + right detail bands), run on complete OCR items
+            unparsed_multicolumn = False
+            if mode == MODE_TABLE and not tables:
+                b_tables, b_boxes, unparsed_multicolumn = self._extract_borderless_shaded_tables(
+                    gray, ocr_items, img_w, img_h, extractor_name=mode
+                )
+                tables.extend(b_tables)
+                table_boxes.extend(b_boxes)
+
             # 3. Remaining non-table OCR items -> headings, prose, footnotes
             non_table_items = [
                 item
@@ -276,6 +310,7 @@ class DoclingLocalExtractor:
             tables=tables,
             mean_confidence=round(mean_conf, 4),
             has_figure_or_chart=has_figure_or_chart,
+            raw_metadata={"unparsed_multicolumn_table": True} if unparsed_multicolumn else {},
         )
 
     @staticmethod
@@ -301,7 +336,8 @@ class DoclingLocalExtractor:
             return None
 
         stream = DocumentStream(name=f"page_{physical_page_num}.png", stream=io.BytesIO(png_bytes))
-        conv_res = converter.convert(stream)
+        with _DOCLING_CONV_LOCK:
+            conv_res = converter.convert(stream)
         dl_doc = conv_res.document
 
         units: list[ExtractedUnit] = []
@@ -487,6 +523,448 @@ class DoclingLocalExtractor:
                 )
             )
         return tables, table_boxes
+
+    @staticmethod
+    def _is_multicolumn_tabular_layout(
+        right_items: list[tuple[float, float, float, float, str, float]],
+        img_w: int,
+        img_h: int,
+    ) -> bool:
+        """Detect when right-column items form >= 2 separate data columns (i.e. >= 3 cols total)."""
+        if not right_items:
+            return False
+
+        row_tol = max(10.0, img_h * 0.004)
+        gap_tol = max(8.0, img_w * 0.004)
+        rows: dict[int, list[tuple[float, float, float, float, str, float]]] = {}
+        short_numeric_items = 0
+
+        for it in right_items:
+            cy = (it[1] + it[3]) * 0.5
+            rows.setdefault(round(cy / row_tol), []).append(it)
+            txt = it[4].strip()
+            if len(txt) <= 20 and _SHORT_NUM_DASH_RE.match(txt):
+                short_numeric_items += 1
+
+        multi_box_rows = 0
+        numeric_token_rows = 0
+        for r_items in rows.values():
+            r_sorted = sorted(r_items, key=lambda x: x[0])
+            distinct_cols = 1
+            for prev_it, cur_it in zip(r_sorted, r_sorted[1:]):
+                if cur_it[0] - prev_it[2] >= gap_tol:
+                    distinct_cols += 1
+            if distinct_cols >= 2:
+                multi_box_rows += 1
+            row_txt = " ".join(it[4] for it in r_sorted)
+            num_tokens = _NUMERIC_CELL_TOKEN_RE.findall(row_txt)
+            alpha_words = re.findall(r"[A-Za-z]{3,}", row_txt)
+            if len(num_tokens) >= 3 and len(alpha_words) <= 5:
+                numeric_token_rows += 1
+
+        return multi_box_rows >= 2 or numeric_token_rows >= 3 or short_numeric_items >= 6
+
+    @classmethod
+    def _extract_borderless_shaded_tables(
+        cls,
+        gray: np.ndarray,
+        ocr_items: list[tuple[float, float, float, float, str, float]],
+        img_w: int,
+        img_h: int,
+        *,
+        extractor_name: str = MODE_TABLE,
+    ) -> tuple[list[ExtractedTable], list[BBox], bool]:
+        """Reconstruct 2-column label/detail prose tables; refuse to collapse >=3-col numeric tables."""
+        if len(ocr_items) < 4 or img_w < 200 or img_h < 200:
+            return [], [], False
+
+        # Detect wide horizontal ruling lines (e.g. divider lines between sections/rows)
+        _, binary = cv2.threshold(gray, 200, 255, cv2.THRESH_BINARY_INV)
+        h_len = max(40, int(img_w * 0.25))
+        h_lines = cv2.morphologyEx(binary, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 1)))
+        ys_proj = np.where(h_lines.mean(axis=1) > 35)[0]
+        h_bounds = _cluster_positions(ys_proj.tolist(), gap=15)
+
+        # Also detect light-shaded rectangular regions (e.g. shaded sidebar/row bands)
+        shaded_mask = ((gray >= 215) & (gray <= 246)).astype(np.uint8)
+        row_shade = shaded_mask.mean(axis=1)
+        shaded_rows = np.where(row_shade >= 0.14)[0]
+        if len(h_bounds) < 2 and len(shaded_rows) < max(20, int(img_h * 0.05)):
+            return [], [], False
+
+        # Look for a clear left-label column (x1 <= 36% width) + wide right-body column (x0 >= gutter)
+        left_items = [it for it in ocr_items if it[0] <= img_w * 0.26 and it[2] <= img_w * 0.36 and it[1] > img_h * 0.08 and it[3] < img_h * 0.92]
+        if len(left_items) < 2:
+            return [], [], False
+
+        left_max_x1 = max(it[2] for it in left_items)
+        gutter_x = left_max_x1 + max(12.0, img_w * 0.008)
+        right_items = [it for it in ocr_items if it[0] >= gutter_x and it[1] > img_h * 0.08 and it[3] < img_h * 0.92]
+        if len(right_items) < 2:
+            return [], [], False
+
+        # Guard: if right_items actually represent a >= 3-column numeric/data grid (e.g. financial statement table),
+        # refuse to collapse columns into 2-col "Item | Details" and signal escalation instead.
+        band_y0_all = min(it[1] for it in left_items) - 12.0
+        band_y1_all = max(it[3] for it in left_items) + max(40.0, img_h * 0.04)
+        table_right_items = [it for it in right_items if band_y0_all <= (it[1] + it[3]) * 0.5 <= band_y1_all]
+        if cls._is_multicolumn_tabular_layout(table_right_items, img_w, img_h):
+            return [], [], True
+
+        # Group left_items into distinct label blocks by vertical gap (> 38px at 300dpi or proportional)
+        left_sorted = sorted(left_items, key=lambda it: it[1])
+        label_groups: list[list[tuple[float, float, float, float, str, float]]] = [[left_sorted[0]]]
+        v_gap_tol = max(18.0, img_h * 0.011)
+        for it in left_sorted[1:]:
+            prev_y1 = label_groups[-1][-1][3]
+            if it[1] - prev_y1 <= v_gap_tol:
+                label_groups[-1].append(it)
+            else:
+                label_groups.append([it])
+
+        if len(label_groups) < 2:
+            return [], [], False
+
+        # Verify right-column lines align horizontally beside those label groups
+        rows_out: list[list[str]] = []
+        used_items: list[tuple[float, float, float, float, str, float]] = []
+        table_top_y = min(lg[0][1] for lg in label_groups) - 10.0
+        bottom_limit_y = max(it[3] for it in right_items) + 10.0
+        for b_y in h_bounds:
+            if b_y > table_top_y + 20.0:
+                # Prefer closing at a horizontal rule below the last label group if one exists
+                if b_y > label_groups[-1][-1][3]:
+                    bottom_limit_y = min(bottom_limit_y, float(b_y))
+                    break
+
+        for g_idx, lg in enumerate(label_groups):
+            band_y0 = lg[0][1] - 12.0
+            band_y1 = (
+                label_groups[g_idx + 1][0][1] - 10.0
+                if g_idx + 1 < len(label_groups)
+                else bottom_limit_y
+            )
+            band_right = sorted(
+                [it for it in right_items if band_y0 <= (it[1] + it[3]) * 0.5 <= band_y1],
+                key=lambda it: (round(it[1] / 12.0), it[0]),
+            )
+            if not band_right:
+                continue
+            label_txt = " ".join(it[4] for it in lg).strip()
+            detail_txt = " ".join(it[4] for it in band_right).strip()
+            if label_txt and detail_txt:
+                rows_out.append([label_txt, detail_txt])
+                used_items.extend(lg)
+                used_items.extend(band_right)
+
+        if len(rows_out) < 2:
+            return [], [], False
+
+        tx0 = min(it[0] for it in used_items)
+        ty0 = min(it[1] for it in used_items)
+        tx1 = max(it[2] for it in used_items)
+        ty1 = max(it[3] for it in used_items)
+        tbbox = BBox(
+            x0=float(tx0),
+            y0=float(ty0),
+            x1=float(tx1),
+            y1=float(ty1),
+            coord_space="image_px",
+            width=float(img_w),
+            height=float(img_h),
+        )
+        headers = ["Item", "Details"]
+        mean_c = sum(it[5] for it in used_items) / len(used_items)
+        tbl = ExtractedTable(
+            flattened_headers=headers,
+            rows_json=rows_out,
+            markdown_text=table_to_markdown(headers, rows_out),
+            detected_unit=detect_table_unit(headers[0], headers[1], *(r[1] for r in rows_out)),
+            row_count=len(rows_out),
+            col_count=2,
+            integrity_status="valid",
+            bbox_json=tbbox,
+            confidence=round(mean_c, 4),
+            extractor=extractor_name,
+        )
+        return [tbl], [tbbox], False
+
+    @staticmethod
+    def _dedup_int_boxes(raw_boxes: list[list[int]]) -> list[list[int]]:
+        dedup_boxes: list[list[int]] = []
+        for b in raw_boxes:
+            if len(b) != 4:
+                continue
+            bx0, by0, bx1, by1 = [int(v) for v in b]
+            if bx1 <= bx0 or by1 <= by0:
+                continue
+            overlaps = False
+            for kb in dedup_boxes:
+                ix0, iy0 = max(bx0, kb[0]), max(by0, kb[1])
+                ix1, iy1 = min(bx1, kb[2]), min(by1, kb[3])
+                if ix1 > ix0 and iy1 > iy0:
+                    inter = float((ix1 - ix0) * (iy1 - iy0))
+                    min_area = max(1.0, float(min((bx1 - bx0) * (by1 - by0), (kb[2] - kb[0]) * (kb[3] - kb[1]))))
+                    if inter / min_area > 0.60:
+                        overlaps = True
+                        break
+            if not overlaps:
+                dedup_boxes.append([bx0, by0, bx1, by1])
+        return dedup_boxes
+
+    @staticmethod
+    def _ocr_single_strip_crop(
+        ocr: RapidOCR,
+        img: np.ndarray,
+        box: list[int],
+        img_w: int,
+        img_h: int,
+    ) -> list[tuple[float, float, float, float, str, float]]:
+        """Pad, 2x-upscale, and OCR a single horizontal strip (det+rec with single-line rec_only fallback)."""
+        sx0, sy0, sx1, sy1 = box
+        box_h = sy1 - sy0
+        pad_x = max(20, int(img_w * 0.012))
+        pad_y = max(10, int(box_h * 0.25))
+        cx0 = max(0, sx0 - pad_x)
+        cy0 = max(0, sy0 - pad_y)
+        cx1 = min(img_w, sx1 + pad_x)
+        cy1 = min(img_h, sy1 + pad_y)
+        crop = img[cy0:cy1, cx0:cx1]
+        if crop.size == 0:
+            return []
+
+        scale = 2.0
+        up = cv2.resize(crop, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        border = 16
+        padded = cv2.copyMakeBorder(
+            up, border, border, border, border, cv2.BORDER_CONSTANT, value=(255, 255, 255)
+        )
+
+        strip_items: list[tuple[float, float, float, float, str, float]] = []
+        det_res, _ = ocr(padded, use_det=True, use_cls=False, use_rec=True)
+        if det_res:
+            for entry in det_res:
+                poly, text, conf = entry[0], str(entry[1] or "").strip(), float(entry[2])
+                if not text:
+                    continue
+                xs = [max(0.0, (float(pt[0]) - border) / scale) for pt in poly]
+                ys = [max(0.0, (float(pt[1]) - border) / scale) for pt in poly]
+                strip_items.append(
+                    (cx0 + min(xs), cy0 + min(ys), cx0 + max(xs), cy0 + max(ys), text, conf)
+                )
+
+        best_alnum = max((sum(ch.isalnum() for ch in it[4]) for it in strip_items), default=0)
+        max_conf = max((it[5] for it in strip_items), default=0.0)
+        single_line_limit = max(65, int(img_h * 0.028))
+        if box_h <= single_line_limit and (not strip_items or best_alnum < 4 or max_conf < 0.78):
+            rec_res, _ = ocr(padded, use_det=False, use_cls=False, use_rec=True)
+            if rec_res:
+                for entry in rec_res:
+                    text, conf = str(entry[0] or "").strip(), float(entry[1])
+                    rec_alnum = sum(ch.isalnum() for ch in text)
+                    if text and (rec_alnum > best_alnum or conf > max_conf):
+                        strip_items = [(float(sx0), float(sy0), float(sx1), float(sy1), text, conf)]
+                        break
+        return strip_items
+
+    @classmethod
+    def _recover_missing_ocr_items(
+        cls,
+        *,
+        img: np.ndarray,
+        gray: np.ndarray,
+        ocr: RapidOCR,
+        ocr_items: list[tuple[float, float, float, float, str, float]],
+        table_boxes: list[BBox],
+        img_w: int,
+        img_h: int,
+        conf_threshold: float,
+    ) -> list[tuple[float, float, float, float, str, float]]:
+        """Detect uncovered horizontal text strips or garbled OCR boxes and recover them on cropped lines."""
+        from src.extraction.completeness import _NUMERIC_CELL_RE, _find_uncovered_text_strips
+
+        ink_mask = gray < 225
+        if img_h > 20 and img_w > 20:
+            ink_mask[:4, :] = False
+            ink_mask[-4:, :] = False
+            ink_mask[:, :4] = False
+            ink_mask[:, -4:] = False
+
+        covered_mask = np.zeros_like(ink_mask, dtype=bool)
+        outlier_boxes: list[list[int]] = []
+        for ix0, iy0, ix1, iy1, txt, conf in ocr_items:
+            px0 = max(0, int(round(ix0)) - 4)
+            py0 = max(0, int(round(iy0)) - 4)
+            px1 = min(img_w, int(round(ix1)) + 4)
+            py1 = min(img_h, int(round(iy1)) + 4)
+            covered_mask[py0:py1, px0:px1] = True
+            stripped = "".join(txt.split())
+            if len(stripped) >= 3:
+                alnum = sum(ch.isalnum() for ch in stripped)
+                is_num = any(ch.isdigit() for ch in stripped) and bool(_NUMERIC_CELL_RE.match(stripped))
+                is_garbled = len(stripped) >= 4 and (alnum / max(1, len(stripped))) < 0.35 and not is_num
+                if is_garbled or conf < conf_threshold:
+                    outlier_boxes.append([int(round(ix0)), int(round(iy0)), int(round(ix1)), int(round(iy1))])
+
+        for tb in table_boxes:
+            tx0, ty0, tx1, ty1 = tb.to_image_px(img_w, img_h)
+            covered_mask[max(0, ty0 - 6) : min(img_h, ty1 + 6), max(0, tx0 - 6) : min(img_w, tx1 + 6)] = True
+
+        strips = _find_uncovered_text_strips(ink_mask, covered_mask)
+        target_boxes = cls._dedup_int_boxes(strips + outlier_boxes)
+        if not target_boxes:
+            return ocr_items
+
+        updated = list(ocr_items)
+        for box in target_boxes:
+            for rx0, ry0, rx1, ry1, rtext, rconf in cls._ocr_single_strip_crop(ocr, img, box, img_w, img_h):
+                r_alnum = sum(ch.isalnum() for ch in rtext)
+                if r_alnum == 0 and len(rtext) < 2:
+                    continue
+                replaced = False
+                duplicate = False
+                for idx, (ex0, ey0, ex1, ey1, etext, econf) in enumerate(updated):
+                    ix0, iy0 = max(rx0, ex0), max(ry0, ey0)
+                    ix1, iy1 = min(rx1, ex1), min(ry1, ey1)
+                    if ix1 <= ix0 or iy1 <= iy0:
+                        continue
+                    inter = float((ix1 - ix0) * (iy1 - iy0))
+                    min_a = max(1.0, float(min((ex1 - ex0) * (ey1 - ey0), (rx1 - rx0) * (ry1 - ry0))))
+                    if inter / min_a > 0.45:
+                        ex_alnum = sum(ch.isalnum() for ch in etext)
+                        if (ex_alnum <= 2 and r_alnum >= 4) or (rconf >= econf + 0.08 and r_alnum >= ex_alnum):
+                            updated[idx] = (rx0, ry0, rx1, ry1, rtext, rconf)
+                            replaced = True
+                        else:
+                            duplicate = True
+                        break
+                if not replaced and not duplicate:
+                    updated.append((rx0, ry0, rx1, ry1, rtext, rconf))
+        return updated
+
+    def recover_uncovered_text_strips(
+        self,
+        png_bytes: bytes,
+        base_result: PageExtractionResult,
+        strip_bboxes: list[list[int]],
+        outlier_bboxes: list[list[int]] | None = None,
+        *,
+        source_id: Any = None,
+    ) -> PageExtractionResult:
+        """Tier 1 surgical recovery: upscale and re-OCR uncovered text strips & low-conf/garbled units."""
+        dedup_boxes = self._dedup_int_boxes(list(strip_bboxes or []) + list(outlier_bboxes or []))
+        if not dedup_boxes:
+            return base_result
+
+        arr = np.frombuffer(png_bytes, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return base_result
+        img_h, img_w = img.shape[:2]
+
+        ocr = _get_rapidocr()
+        timer = StageTimer()
+        units = list(base_result.units)
+        recovered_any = False
+
+        with timer:
+            for box in dedup_boxes:
+                for rx0, ry0, rx1, ry1, rtext, rconf in self._ocr_single_strip_crop(ocr, img, box, img_w, img_h):
+                    r_alnum = sum(ch.isalnum() for ch in rtext)
+                    if r_alnum == 0 and len(rtext) < 2:
+                        continue
+                    new_box = BBox(
+                        x0=max(0.0, float(rx0)),
+                        y0=max(0.0, float(ry0)),
+                        x1=min(float(img_w), float(rx1)),
+                        y1=min(float(img_h), float(ry1)),
+                        coord_space="image_px",
+                        width=float(img_w),
+                        height=float(img_h),
+                    )
+
+                    # Replace overlapping lower-quality/garbled unit or insert new recovered line
+                    replaced = False
+                    duplicate = False
+                    for idx, existing in enumerate(units):
+                        if existing.bbox_json is None:
+                            continue
+                        ex0, ey0, ex1, ey1 = existing.bbox_json.to_image_px(img_w, img_h)
+                        ix0, iy0 = max(int(rx0), ex0), max(int(ry0), ey0)
+                        ix1, iy1 = min(int(rx1), ex1), min(int(ry1), ey1)
+                        if ix1 <= ix0 or iy1 <= iy0:
+                            continue
+                        inter = float((ix1 - ix0) * (iy1 - iy0))
+                        e_area = max(1.0, float((ex1 - ex0) * (ey1 - ey0)))
+                        n_area = max(1.0, float((rx1 - rx0) * (ry1 - ry0)))
+                        if inter / min(e_area, n_area) > 0.45:
+                            ex_alnum = sum(ch.isalnum() for ch in existing.content_text)
+                            if (ex_alnum <= 2 and r_alnum >= 4) or (
+                                rconf >= existing.confidence + 0.08 and r_alnum >= ex_alnum
+                            ):
+                                units[idx] = ExtractedUnit(
+                                    unit_type=existing.unit_type,
+                                    heading_path=existing.heading_path,
+                                    content_text=rtext,
+                                    bbox_json=new_box,
+                                    confidence=round(min(1.0, max(0.0, rconf)), 4),
+                                    extractor="strip_ocr",
+                                )
+                                replaced = True
+                                recovered_any = True
+                            else:
+                                duplicate = True
+                            break
+
+                    if not replaced and not duplicate:
+                        units.append(
+                            ExtractedUnit(
+                                unit_type="text",
+                                heading_path=None,
+                                content_text=rtext,
+                                bbox_json=new_box,
+                                confidence=round(min(1.0, max(0.0, rconf)), 4),
+                                extractor="strip_ocr",
+                            )
+                        )
+                        recovered_any = True
+
+        if not recovered_any:
+            return base_result
+
+        # Re-sort units in reading order and refresh mean confidence
+        def _sort_key(u: ExtractedUnit) -> tuple[int, float]:
+            if u.bbox_json is None:
+                return (999999, 0.0)
+            ux0, uy0, _, _ = u.bbox_json.to_image_px(img_w, img_h)
+            return (round(uy0 / 12.0), float(ux0))
+
+        units.sort(key=_sort_key)
+        confs = [u.confidence for u in units] + [t.confidence for t in base_result.tables]
+        mean_c = sum(confs) / len(confs) if confs else base_result.mean_confidence
+
+        if self.telemetry is not None:
+            self.telemetry.log_call(
+                stage="extract_strip_ocr",
+                provider="local",
+                model="rapidocr-strip-recovery-v1",
+                source_id=source_id,
+                call_count=len(dedup_boxes),
+                latency_ms=timer.latency_ms,
+            )
+
+        ext_label = (
+            base_result.extractor
+            if "strip_ocr" in base_result.extractor
+            else f"{base_result.extractor}+strip_ocr"
+        )
+        return base_result.model_copy(
+            update={
+                "extractor": ext_label,
+                "units": units,
+                "mean_confidence": round(mean_c, 4),
+            }
+        )
 
     @staticmethod
     def _detect_graphic_regions(

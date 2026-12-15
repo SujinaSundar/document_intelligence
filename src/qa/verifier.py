@@ -25,6 +25,7 @@ from src.qa.calculator import (
 )
 from src.qa.retriever import HybridRetriever, RetrievalResult
 from src.qa.thread_resolver import ThreadResolution, ThreadResolver
+from src.security import PROMPT_INJECTION_GUARD_NOTICE, wrap_untrusted_evidence
 from src.telemetry import StageTimer, TelemetryLogger
 
 logger = logging.getLogger(__name__)
@@ -439,13 +440,46 @@ class AnswerVerifier:
         parent_tables_by_id: dict[str, str] = {}
         if parent_tids:
             t_rows = conn.execute(
-                "SELECT table_id, table_title, markdown_text, detected_unit FROM structured_tables WHERE table_id = ANY(%s::uuid[])",
+                """
+                SELECT st.table_id, st.table_title, st.markdown_text, st.detected_unit,
+                       st.logical_table_id
+                FROM structured_tables st
+                WHERE st.table_id = ANY(%s::uuid[])
+                """,
                 (parent_tids,),
             ).fetchall()
+            logical_ids = [
+                str(tr["logical_table_id"])
+                for tr in t_rows
+                if tr.get("logical_table_id") is not None
+            ]
+            sib_by_logical: dict[str, list[str]] = {}
+            if logical_ids:
+                sib_rows = conn.execute(
+                    """
+                    SELECT st.logical_table_id, st.table_id, st.table_title,
+                           st.markdown_text, st.detected_unit, ts.segment_order
+                    FROM structured_tables st
+                    LEFT JOIN table_segments ts ON ts.table_id = st.table_id
+                    WHERE st.logical_table_id = ANY(%s::uuid[])
+                    ORDER BY COALESCE(ts.segment_order, 1), st.physical_page_num
+                    """,
+                    (logical_ids,),
+                ).fetchall()
+                for sr in sib_rows:
+                    lid = str(sr["logical_table_id"])
+                    sib_by_logical.setdefault(lid, []).append(
+                        f"{sr['table_title'] or ''} {sr['detected_unit'] or ''} {sr['markdown_text'] or ''}"
+                    )
             for tr in t_rows:
-                parent_tables_by_id[str(tr["table_id"])] = (
-                    f"{tr['table_title'] or ''} {tr['detected_unit'] or ''} {tr['markdown_text'] or ''}"
-                )
+                tid_str = str(tr["table_id"])
+                lid = str(tr["logical_table_id"]) if tr.get("logical_table_id") else None
+                if lid and lid in sib_by_logical:
+                    parent_tables_by_id[tid_str] = "\n".join(sib_by_logical[lid])
+                else:
+                    parent_tables_by_id[tid_str] = (
+                        f"{tr['table_title'] or ''} {tr['detected_unit'] or ''} {tr['markdown_text'] or ''}"
+                    )
 
         def _chunk_corpus(cid_str: str) -> str:
             r = db_chunks.get(cid_str)
@@ -459,6 +493,12 @@ class AnswerVerifier:
             if isinstance(meta, dict):
                 parts.append(str(meta.get("heading_path") or ""))
                 parts.append(str(meta.get("table_title") or ""))
+            if r.get("physical_page_num") is not None:
+                pnum = r["physical_page_num"]
+                parts.append(f"physical page {pnum} page {pnum}")
+            att = str(r.get("attachment_filename") or (meta.get("attachment_filename") if isinstance(meta, dict) else "") or "").strip()
+            if att:
+                parts.append(att)
             return "\n".join(parts)
 
         # 2. Verbatim value fidelity & sign/entity/period alignment
@@ -1015,7 +1055,16 @@ class QAPipeline:
                 "parent_tables": table_dicts,
                 "footnotes": footnote_dicts,
             }
-            return f"{_QA_PROMPT}\n\nCONTEXT:\n{json.dumps(payload)}"
+            guard = (
+                f"{PROMPT_INJECTION_GUARD_NOTICE}\n\n"
+                if self.settings.enable_prompt_injection_delimiters
+                else ""
+            )
+            ctx_json = wrap_untrusted_evidence(
+                json.dumps(payload),
+                enabled=self.settings.enable_prompt_injection_delimiters,
+            )
+            return f"{_QA_PROMPT}\n\n{guard}CONTEXT:\n{ctx_json}"
 
         def _tok_len(text: str) -> int:
             try:

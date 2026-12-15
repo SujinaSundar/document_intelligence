@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from src.config import Settings, get_settings
 from src.llm_utils import post_gemini_generate_json
+from src.security import PROMPT_INJECTION_GUARD_NOTICE, wrap_untrusted_evidence
 from src.telemetry import StageTimer, TelemetryLogger
 
 logger = logging.getLogger(__name__)
@@ -512,10 +513,18 @@ class ThreadResolver:
         return None
 
     def _call_gemini(self, thread_text: str, *, model: str) -> tuple[dict[str, Any], int, int, str]:
+        guard = (
+            f"{PROMPT_INJECTION_GUARD_NOTICE}\n\n"
+            if self.settings.enable_prompt_injection_delimiters
+            else ""
+        )
+        wrapped = wrap_untrusted_evidence(
+            thread_text, enabled=self.settings.enable_prompt_injection_delimiters
+        )
         return post_gemini_generate_json(
             api_key=self.settings.gemini_api_key,
             model=model,
-            parts=[{"text": f"{_THREAD_PROMPT}\n\nTHREAD:\n{thread_text}"}],
+            parts=[{"text": f"{_THREAD_PROMPT}\n\n{guard}THREAD:\n{wrapped}"}],
             max_output_tokens=4096,
             timeout=45.0,
             http_client=self._http_client,
@@ -523,12 +532,20 @@ class ThreadResolver:
 
     def _call_ollama(self, thread_text: str, *, model: str) -> tuple[dict[str, Any], int, int, str]:
         url = f"{self.settings.ollama_base_url.rstrip('/')}/api/chat"
+        guard = (
+            f"{PROMPT_INJECTION_GUARD_NOTICE}\n\n"
+            if self.settings.enable_prompt_injection_delimiters
+            else ""
+        )
+        wrapped = wrap_untrusted_evidence(
+            thread_text, enabled=self.settings.enable_prompt_injection_delimiters
+        )
         body = {
             "model": model,
             "stream": False,
             "format": ThreadResolution.model_json_schema(),
             "options": {"temperature": 0.0},
-            "messages": [{"role": "user", "content": f"{_THREAD_PROMPT}\n\nTHREAD:\n{thread_text}"}],
+            "messages": [{"role": "user", "content": f"{_THREAD_PROMPT}\n\n{guard}THREAD:\n{wrapped}"}],
         }
         client = self._http_client or httpx.Client(timeout=60.0)
         close_client = self._http_client is None

@@ -20,8 +20,10 @@ class IndexMetadataMismatchError(RuntimeError):
     """Raised when attempting to mix incompatible embedding models or dimensions in pgvector."""
 
 
-@lru_cache(maxsize=2)
-def _get_fastembed_model(model_name: str) -> TextEmbedding:
+@lru_cache(maxsize=4)
+def _get_fastembed_model(model_name: str, onnx_threads: int | None = None) -> TextEmbedding:
+    if onnx_threads and onnx_threads > 0:
+        return TextEmbedding(model_name=model_name, threads=onnx_threads)
     return TextEmbedding(model_name=model_name)
 
 
@@ -87,7 +89,7 @@ class BGEEmbedder:
         self,
         texts: list[str],
         *,
-        batch_size: int = 32,
+        batch_size: int | None = None,
         source_id: UUID | None = None,
         conn: psycopg.Connection | None = None,
     ) -> list[list[float]]:
@@ -95,12 +97,14 @@ class BGEEmbedder:
         if not texts:
             return []
 
+        eff_batch = batch_size if batch_size is not None else self.settings.embed_batch_size
+        onnx_threads = self.settings.embed_onnx_threads if self.settings.embed_onnx_threads > 0 else None
         timer = StageTimer()
         with timer:
-            model = _get_fastembed_model(self.model_name)
+            model = _get_fastembed_model(self.model_name, onnx_threads)
             vectors = [
                 _l2_normalize([float(x) for x in vec])
-                for vec in model.embed(texts, batch_size=batch_size)
+                for vec in model.embed(texts, batch_size=eff_batch)
             ]
 
         if vectors and len(vectors[0]) != self.embedding_dim:
@@ -143,7 +147,7 @@ class BGEEmbedder:
         source_id: UUID | None = None,
         thread_id: UUID | None = None,
         replace_existing: bool = True,
-        batch_size: int = 32,
+        batch_size: int | None = None,
     ) -> list[UUID]:
         """Check index_metadata lock, compute batched embeddings, and upsert chunks into PostgreSQL."""
         ensure_index_metadata_lock(conn, self.model_name, self.embedding_dim)
@@ -177,11 +181,13 @@ class BGEEmbedder:
                 """
                 INSERT INTO chunks (
                     chunk_id, thread_id, source_id, physical_page_num, chunk_type,
-                    parent_table_id, token_count, content_text, tsv, embedding, metadata_json
+                    parent_table_id, logical_table_id, token_count, content_text, tsv, embedding,
+                    extraction_run_id, metadata_json
                 )
                 VALUES (
                     %s, %s, %s, %s, %s,
-                    %s, %s, %s, to_tsvector('english', %s), %s::vector, %s::jsonb
+                    %s, %s, %s, %s, to_tsvector('english', %s), %s::vector,
+                    %s, %s::jsonb
                 )
                 """,
                 (
@@ -191,10 +197,12 @@ class BGEEmbedder:
                     chunk.physical_page_num,
                     chunk.chunk_type,
                     str(chunk.parent_table_id) if chunk.parent_table_id else None,
+                    str(chunk.logical_table_id) if chunk.logical_table_id else None,
                     chunk.token_count,
                     chunk.content_text,
                     chunk.content_text,
                     _format_pgvector(vec),
+                    str(chunk.extraction_run_id) if chunk.extraction_run_id else None,
                     json.dumps(chunk.metadata_json),
                 ),
             )

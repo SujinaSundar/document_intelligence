@@ -7,10 +7,13 @@ import hashlib
 import json
 import logging
 import math
+import threading
 import time
 from typing import Any, Literal
 
+import cv2
 import httpx
+import numpy as np
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from src.config import Settings, get_settings
@@ -30,6 +33,46 @@ logger = logging.getLogger(__name__)
 
 EXTRACTOR_NAME = "vision_llm"
 DEFAULT_RATE_LIMIT_BACKOFF_SEC = 8.0
+
+
+class _SharedRateLimiter:
+    """Thread-safe RPM + concurrency limiter for cloud Vision LLM calls."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._next_allowed_at: dict[str, float] = {}
+        self._semaphores: dict[tuple[str, int], threading.Semaphore] = {}
+
+    def get_semaphore(self, provider: str, max_concurrency: int) -> threading.Semaphore:
+        key = (provider, max(1, int(max_concurrency)))
+        with self._lock:
+            sem = self._semaphores.get(key)
+            if sem is None:
+                sem = threading.Semaphore(key[1])
+                self._semaphores[key] = sem
+            return sem
+
+    def wait_slot(self, provider: str, rpm_limit: int) -> float:
+        """Reserve next rate-limited time slot cleanly without holding the lock across sleep."""
+        if rpm_limit <= 0:
+            return 0.0
+        min_interval = 60.0 / float(rpm_limit)
+        with self._lock:
+            now = time.monotonic()
+            scheduled = max(now, self._next_allowed_at.get(provider, 0.0))
+            self._next_allowed_at[provider] = scheduled + min_interval
+            wait_sec = max(0.0, scheduled - now)
+        if wait_sec > 0.0:
+            time.sleep(wait_sec)
+        return wait_sec
+
+    def reset(self) -> None:
+        with self._lock:
+            self._next_allowed_at.clear()
+            self._semaphores.clear()
+
+
+_GLOBAL_VLM_LIMITER = _SharedRateLimiter()
 
 
 class VisionLLMUnavailableError(RuntimeError):
@@ -97,6 +140,22 @@ class VisionUnitSchema(BaseModel):
         description="Normalized [x0, y0, x1, y1] in 0..1 (or 0..1000 coerced) image coordinates.",
     )
 
+    @field_validator("unit_type", mode="before")
+    @classmethod
+    def _normalize_unit_type(cls, value: Any) -> str:
+        low = str(value or "text").strip().lower()
+        if low in {"text", "heading", "footnote", "figure", "chart"}:
+            return low
+        if low in {"footer", "page_footer", "page_number", "note", "notes"}:
+            return "footnote"
+        if low in {"header", "page_header", "title", "subtitle", "section", "banner"}:
+            return "heading"
+        if low in {"diagram", "image", "photo", "illustration", "logo"}:
+            return "figure"
+        if low in {"graph", "plot", "timeline", "bar_chart", "line_chart"}:
+            return "chart"
+        return "text"
+
     @field_validator("heading_path", mode="before")
     @classmethod
     def _normalize_heading_path(cls, value: Any) -> str | None:
@@ -139,7 +198,10 @@ _VISION_PROMPT = (
     "'tables': [{'table_title': str|null, 'flattened_headers': [str], 'rows': [[str]], "
     "'detected_unit': str|null, 'bbox_norm': [x0,y0,x1,y1]}], 'confidence': float}. "
     "Coordinates in bbox_norm are 0..1000. Preserve exact numbers, currency signs, and chart labels. "
-    "For any embedded chart, bar/line plot, or figure with plotted data, ALSO extract its values into 'tables' "
+    "For tables with multi-row or spanning headers, align every row value strictly to its exact leaf column "
+    "(combine group + leaf header into flattened_headers without shifting columns or dropping trailing cells). "
+    "For any embedded chart, bar/line plot, color-coded timeline/Gantt matrix, or figure with plotted data, "
+    "ALSO extract its exact values (e.g., start-end range and color-legend series) into 'tables' "
     "as a structured (category / x_axis, series_name, value) table with headers like ['category', 'series_name', 'value'] "
     "(or ['x_axis', 'series_name', 'value']) and set 'table_title' to the chart heading."
 )
@@ -201,6 +263,7 @@ class VisionLLMExtractor:
                 "prompt_hash": prompt_hash,
                 "schema_hash": schema_hash,
                 "vision_max_retries": self.settings.vision_max_retries,
+                "colored_matrix_version": "v5",
             }
         )
 
@@ -227,11 +290,23 @@ class VisionLLMExtractor:
             try:
                 with timer:
                     if use_gemini:
-                        raw_json, input_tokens, output_tokens, finish_reason = self._call_gemini(
-                            png_bytes,
-                            model=model,
-                            compact_hint=(attempt > 0),
-                        )
+                        if self._http_client is None:
+                            sem = _GLOBAL_VLM_LIMITER.get_semaphore(
+                                provider, self.settings.vlm_max_concurrency
+                            )
+                            with sem:
+                                _GLOBAL_VLM_LIMITER.wait_slot(provider, self.settings.vlm_rpm_limit)
+                                raw_json, input_tokens, output_tokens, finish_reason = self._call_gemini(
+                                    png_bytes,
+                                    model=model,
+                                    compact_hint=(attempt > 0),
+                                )
+                        else:
+                            raw_json, input_tokens, output_tokens, finish_reason = self._call_gemini(
+                                png_bytes,
+                                model=model,
+                                compact_hint=(attempt > 0),
+                            )
                     else:
                         raw_json, input_tokens, output_tokens, finish_reason = self._call_ollama(
                             png_bytes,
@@ -257,7 +332,7 @@ class VisionLLMExtractor:
                     )
 
                 parsed = self.schema_cls.model_validate(raw_json)
-                return self._to_page_result(
+                result = self._to_page_result(
                     parsed,
                     physical_page_num=physical_page_num,
                     provider=provider,
@@ -265,12 +340,23 @@ class VisionLLMExtractor:
                     img_w=img_width,
                     img_h=img_height,
                 )
+                if result.tables:
+                    from src.extraction.extractors.colored_matrix import reconcile_colored_matrix_tables
+
+                    result = reconcile_colored_matrix_tables(png_bytes, result)
+                return result
             except (VisionLLMUnavailableError, ValidationError, httpx.HTTPError, json.JSONDecodeError, ValueError) as exc:
                 last_error = exc
                 status_code = getattr(exc, "status_code", None)
                 if status_code is None and isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
                     status_code = exc.response.status_code
-                is_rate_limit = status_code == 429 or "HTTP 429" in str(exc)
+                err_str = str(exc)
+                is_transient = (
+                    status_code in {429, 503}
+                    or "HTTP 429" in err_str
+                    or "HTTP 503" in err_str
+                    or isinstance(exc, httpx.TimeoutException)
+                )
 
                 logger.warning(
                     "Vision LLM attempt %d/%d failed via %s/%s: %s",
@@ -282,7 +368,7 @@ class VisionLLMExtractor:
                 )
                 if attempt + 1 >= max_attempts:
                     break
-                if is_rate_limit:
+                if is_transient:
                     retry_after = getattr(exc, "retry_after_sec", None)
                     backoff_sec = (
                         float(retry_after)
@@ -290,7 +376,8 @@ class VisionLLMExtractor:
                         else DEFAULT_RATE_LIMIT_BACKOFF_SEC
                     )
                     logger.warning(
-                        "Vision LLM rate-limited (HTTP 429) via %s/%s; sleeping %.1fs before retry",
+                        "Vision LLM transient error (HTTP %s) via %s/%s; sleeping %.1fs before retry",
+                        status_code or "429/503",
                         provider,
                         model,
                         backoff_sec,
@@ -299,6 +386,96 @@ class VisionLLMExtractor:
 
         raise VisionLLMUnavailableError(
             f"Vision LLM extraction failed after {max_attempts} attempt(s) via {provider}/{model}: {last_error}"
+        )
+
+    def extract_region_png(
+        self,
+        png_bytes: bytes,
+        crop_box: tuple[int, int, int, int],
+        *,
+        physical_page_num: int,
+        img_width: int,
+        img_height: int,
+        source_id: Any = None,
+    ) -> PageExtractionResult:
+        """Crop a localized failing region, call Vision LLM, and remap bboxes to full-page coordinates."""
+        arr = np.frombuffer(png_bytes, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return self.extract_page_png(
+                png_bytes,
+                physical_page_num=physical_page_num,
+                img_width=img_width,
+                img_height=img_height,
+                source_id=source_id,
+            )
+        h, w = img.shape[:2]
+        cx0 = max(0, min(w - 1, int(crop_box[0])))
+        cy0 = max(0, min(h - 1, int(crop_box[1])))
+        cx1 = max(cx0 + 1, min(w, int(crop_box[2])))
+        cy1 = max(cy0 + 1, min(h, int(crop_box[3])))
+        crop_img = img[cy0:cy1, cx0:cx1]
+        ok, encoded = cv2.imencode(".png", crop_img)
+        if not ok:
+            return self.extract_page_png(
+                png_bytes,
+                physical_page_num=physical_page_num,
+                img_width=img_width,
+                img_height=img_height,
+                source_id=source_id,
+            )
+        crop_bytes = encoded.tobytes()
+        crop_h, crop_w = crop_img.shape[:2]
+        res = self.extract_page_png(
+            crop_bytes,
+            physical_page_num=physical_page_num,
+            img_width=crop_w,
+            img_height=crop_h,
+            source_id=source_id,
+        )
+
+        # Project extracted crop bboxes back into full-page pixel coordinate frame
+        remapped_units: list[ExtractedUnit] = []
+        for u in res.units:
+            if u.bbox_json is not None:
+                ux0, uy0, ux1, uy1 = u.bbox_json.to_image_px(crop_w, crop_h)
+                new_box = BBox(
+                    x0=float(cx0 + ux0),
+                    y0=float(cy0 + uy0),
+                    x1=float(cx0 + ux1),
+                    y1=float(cy0 + uy1),
+                    coord_space="image_px",
+                    width=float(img_width),
+                    height=float(img_height),
+                )
+                remapped_units.append(u.model_copy(update={"bbox_json": new_box}))
+            else:
+                remapped_units.append(u)
+
+        remapped_tables: list[ExtractedTable] = []
+        for t in res.tables:
+            if t.bbox_json is not None:
+                tx0, ty0, tx1, ty1 = t.bbox_json.to_image_px(crop_w, crop_h)
+                new_tbox = BBox(
+                    x0=float(cx0 + tx0),
+                    y0=float(cy0 + ty0),
+                    x1=float(cx0 + tx1),
+                    y1=float(cy0 + ty1),
+                    coord_space="image_px",
+                    width=float(img_width),
+                    height=float(img_height),
+                )
+                remapped_tables.append(t.model_copy(update={"bbox_json": new_tbox}))
+            else:
+                remapped_tables.append(t)
+
+        return res.model_copy(
+            update={
+                "extractor": f"{res.extractor}_crop",
+                "units": remapped_units,
+                "tables": remapped_tables,
+                "raw_metadata": {**res.raw_metadata, "crop_box": [cx0, cy0, cx1, cy1]},
+            }
         )
 
     def _call_gemini(
@@ -323,8 +500,8 @@ class VisionLLMExtractor:
                 api_key=self.settings.gemini_api_key,
                 model=model,
                 parts=parts,
-                max_output_tokens=4096 if not compact_hint else 8192,
-                timeout=60.0,
+                max_output_tokens=8192,
+                timeout=90.0,
                 http_client=self._http_client,
             )
         except httpx.HTTPStatusError as exc:

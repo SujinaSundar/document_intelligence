@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -15,14 +16,16 @@ from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
-# Default per-1M-token USD pricing (free-tier / local providers default to $0.00).
+# Per-1M-token USD pricing for cloud LLM providers (local providers default to $0.00).
 MODEL_PRICING_PER_1M: dict[str, tuple[Decimal, Decimal]] = {
-    "gemini-3.5-flash-lite": (Decimal("0.0"), Decimal("0.0")),
-    "gemini-2.5-flash": (Decimal("0.0"), Decimal("0.0")),
+    "gemini-3.5-flash-lite": (Decimal("0.10"), Decimal("0.40")),
+    "gemini-2.5-flash-lite": (Decimal("0.10"), Decimal("0.40")),
+    "gemini-2.5-flash": (Decimal("0.30"), Decimal("2.50")),
+    "gemini-2.5-pro": (Decimal("1.25"), Decimal("10.00")),
+    "prebuilt-layout": (Decimal("10.00"), Decimal("0.00")),
     "qwen2.5vl:7b": (Decimal("0.0"), Decimal("0.0")),
     "BAAI/bge-base-en-v1.5": (Decimal("0.0"), Decimal("0.0")),
     "BAAI/bge-reranker-base": (Decimal("0.0"), Decimal("0.0")),
-    "prebuilt-layout": (Decimal("0.0"), Decimal("0.0")),
     "pymupdf": (Decimal("0.0"), Decimal("0.0")),
     "clamd": (Decimal("0.0"), Decimal("0.0")),
 }
@@ -37,7 +40,10 @@ def estimate_cost_usd(
     """Estimate USD cost for a single AI or tool call."""
     if provider.lower() in {"local", "ollama", "clamav", "pymupdf", "docling"}:
         return Decimal("0.000000")
-    in_rate, out_rate = MODEL_PRICING_PER_1M.get(model, (Decimal("0.0"), Decimal("0.0")))
+    normalized = model.strip()
+    if normalized.startswith("models/"):
+        normalized = normalized[len("models/") :]
+    in_rate, out_rate = MODEL_PRICING_PER_1M.get(normalized, (Decimal("0.0"), Decimal("0.0")))
     cost = (
         (Decimal(input_tokens) * in_rate) + (Decimal(output_tokens) * out_rate)
     ) / Decimal("1000000")
@@ -87,12 +93,26 @@ class TelemetryLogger:
 
     def __init__(self, conn: psycopg.Connection | None = None) -> None:
         self._conn = conn
+        self._lock = threading.RLock()
+        self._thread_local = threading.local()
         self.events: list[AICallEvent] = []
         self.stage_timings: list[StageTiming] = []
 
     def bind_connection(self, conn: psycopg.Connection) -> None:
         """Attach an open PostgreSQL connection for direct persistence."""
-        self._conn = conn
+        with self._lock:
+            self._conn = conn
+
+    @contextmanager
+    def capture_current_thread(self) -> Iterator[list[AICallEvent]]:
+        """Buffer telemetry events emitted on this worker thread instead of touching self._conn."""
+        buf: list[AICallEvent] = []
+        prev = getattr(self._thread_local, "capture_buf", None)
+        self._thread_local.capture_buf = buf
+        try:
+            yield buf
+        finally:
+            self._thread_local.capture_buf = prev
 
     def log_call(
         self,
@@ -125,10 +145,15 @@ class TelemetryLogger:
             latency_ms=latency_ms,
             estimated_cost_usd=cost,
         )
-        self.events.append(event)
-        target_conn = conn or self._conn
-        if target_conn is not None:
-            self._persist_event(target_conn, event)
+        capture_buf = getattr(self._thread_local, "capture_buf", None)
+        if capture_buf is not None and conn is None:
+            capture_buf.append(event)
+            return event
+        with self._lock:
+            self.events.append(event)
+            target_conn = conn or self._conn
+            if target_conn is not None:
+                self._persist_event(target_conn, event)
         logger.debug(
             "telemetry stage=%s provider=%s model=%s latency_ms=%d tokens=%d/%d cost=%s",
             stage,
@@ -140,6 +165,19 @@ class TelemetryLogger:
             cost,
         )
         return event
+
+    def record_event(
+        self,
+        event: AICallEvent,
+        *,
+        conn: psycopg.Connection | None = None,
+    ) -> None:
+        """Record and persist a pre-built AICallEvent safely on the coordinator connection."""
+        with self._lock:
+            self.events.append(event)
+            target_conn = conn or self._conn
+            if target_conn is not None:
+                self._persist_event(target_conn, event)
 
     @contextmanager
     def measure_stage(

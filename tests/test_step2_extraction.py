@@ -1071,3 +1071,489 @@ def test_degenerate_table_and_chart_anomaly_escalation_gate(tmp_path: Path) -> N
     )
     assert has_degenerate_table_or_chart_anomaly(vlm_page_res.tables, vlm_page_res.units, vec_profile) is False
 
+
+def test_canonical_objects_blueprint_and_manifest_persistence(tmp_path: Path) -> None:
+    """Verify PageProfiler pre-identifies canonical regions and persists canonical_objects_json in page_manifest."""
+    settings = Settings(
+        local_only=True,
+        data_dir=tmp_path,
+        raw_attachments_dir=tmp_path / "raw",
+        quarantine_dir=tmp_path / "quarantine",
+        extraction_cache_dir=tmp_path / "cache",
+    )
+    settings.ensure_directories()
+    apply_schema(settings=settings)
+
+    doc = pymupdf.open()
+    # Page 1: native prose + footer + vector bar chart shapes
+    p1 = doc.new_page(width=612, height=792)
+    p1.insert_textbox(
+        pymupdf.Rect(50, 90, 560, 200),
+        "Executive narrative with sufficient native characters for lossless digital parsing.",
+        fontsize=12,
+    )
+    for bx in (90, 170, 250, 330):
+        p1.draw_rect(pymupdf.Rect(bx, 320, bx + 45, 520), color=(0.1, 0.1, 0.1), fill=(0.15, 0.2, 0.35))
+    p1.insert_text((50, 745), "Annual Report Footnote 1", fontsize=9)
+
+    # Page 2: horizontal dividers + alternating light-shaded row bands (borderless shaded table)
+    p2 = doc.new_page(width=612, height=792)
+    p2.draw_rect(pymupdf.Rect(50, 140, 560, 260), color=None, fill=(0.92, 0.92, 0.94))
+    p2.draw_rect(pymupdf.Rect(50, 280, 560, 420), color=None, fill=(0.92, 0.92, 0.94))
+    p2.draw_line(pymupdf.Point(50, 140), pymupdf.Point(560, 140), color=(0.4, 0.4, 0.4), width=1)
+    p2.draw_line(pymupdf.Point(50, 270), pymupdf.Point(560, 270), color=(0.4, 0.4, 0.4), width=1)
+    pdf_bytes = doc.tobytes()
+
+    thread = ParsedEmailThread(
+        email_filename="canon_test.eml",
+        subject="Canonical Objects Test",
+        messages=[ParsedEmailMessage(sender="ops@example.com", sequence_num=1, body_text="Check blueprint.")],
+        attachments=[],
+    )
+    attachment = ExtractedAttachment(
+        filename="canonical_blueprint.pdf",
+        content_type="application/pdf",
+        raw_bytes=pdf_bytes,
+        sha256=("can" + "a1b2" * 16)[:64],
+        byte_size=len(pdf_bytes),
+    )
+
+    profiler = PageProfiler(settings=settings)
+    router = ExtractionRouter(settings=settings)
+    source_id = None
+    with get_connection(settings) as conn:
+        try:
+            source_id = create_source_record(conn, thread=thread, attachment=attachment, raw_bytes_path="in_mem")
+            save_email_messages(conn, source_id, thread.messages)
+            doc_prof = profiler.profile_pdf_bytes(pdf_bytes, source_id=source_id, conn=conn)
+            conn.commit()
+
+            p1_types = {r.region_type for r in doc_prof.pages[0].canonical_objects}
+            assert "native_prose" in p1_types
+            assert "chart_or_figure" in p1_types
+            assert "header_footer_footnote" in p1_types
+
+            p2_types = {r.region_type for r in doc_prof.pages[1].canonical_objects}
+            assert "borderless_shaded_table" in p2_types
+
+            resolved = router._resolve_profiles(pdf_bytes, profiles=None, source_id=source_id, conn=conn)
+            assert len(resolved) == 2
+            assert {r.region_type for r in resolved[0].canonical_objects} == p1_types
+            assert {r.region_type for r in resolved[1].canonical_objects} == p2_types
+        finally:
+            if source_id is not None:
+                conn.execute("DELETE FROM sources WHERE source_id = %s", (str(source_id),))
+                conn.commit()
+
+
+def test_strip_level_completeness_garble_and_tier1_strip_recovery(tmp_path: Path) -> None:
+    """Verify uncovered horizontal text strips & garble outliers trigger and recover via Tier 1 strip OCR."""
+    from PIL import ImageFont
+    from src.extraction.extractors.docling_ext import DoclingLocalExtractor
+
+    settings = Settings(
+        local_only=True,
+        data_dir=tmp_path,
+        raw_attachments_dir=tmp_path / "raw",
+        quarantine_dir=tmp_path / "quarantine",
+        extraction_cache_dir=tmp_path / "cache",
+    )
+
+    try:
+        font = ImageFont.truetype("arial.ttf", 30)
+    except Exception:
+        font = ImageFont.load_default()
+
+    # Build a 3-line prose image where line 1 & line 3 are large enough to dominate ink (>70% when covered),
+    # while line 2 is missed and a garbled outlier unit is present.
+    img = Image.new("RGB", (1400, 700), "white")
+    draw = ImageDraw.Draw(img)
+    draw.text((80, 90), "Equitable Life Payments Scheme eligibility rules.", fill="black", font=font)
+    draw.text((80, 240), "31 December 2000 committed 1500 million payments.", fill="black", font=font)
+    draw.text((80, 390), "The scheme closed to new entrants in December.", fill="black", font=font)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    partial_res = PageExtractionResult(
+        physical_page_num=1,
+        extractor="docling_fast",
+        extractor_version="docling-fast-test",
+        units=[
+            ExtractedUnit(
+                unit_type="text",
+                content_text="Equitable Life Payments Scheme eligibility rules.",
+                bbox_json=BBox(x0=75, y0=85, x1=920, y1=135, coord_space="image_px", width=1400, height=700),
+                confidence=0.98,
+                extractor="docling_fast",
+            ),
+            ExtractedUnit(
+                unit_type="text",
+                content_text="() ()())",
+                bbox_json=BBox(x0=75, y0=235, x1=220, y1=285, coord_space="image_px", width=1400, height=700),
+                confidence=0.66,
+                extractor="docling_fast",
+            ),
+            ExtractedUnit(
+                unit_type="text",
+                content_text="The scheme closed to new entrants in December.",
+                bbox_json=BBox(x0=75, y0=385, x1=920, y1=435, coord_space="image_px", width=1400, height=700),
+                confidence=0.98,
+                extractor="docling_fast",
+            ),
+        ],
+        tables=[],
+        mean_confidence=0.975,
+    )
+
+    rep = evaluate_page_completeness(partial_res, png_bytes, settings=settings)
+    assert rep.needs_escalation is True
+    assert "uncovered_text_strip" in rep.reasons
+    assert "unit_low_conf_or_garble" in rep.reasons
+    assert rep.garbled_unit_count == 1
+    assert rep.low_conf_outlier_count == 1
+    assert len(rep.uncovered_text_strips) >= 1
+
+    ext = DoclingLocalExtractor(settings=settings)
+    recovered = ext.recover_uncovered_text_strips(
+        png_bytes,
+        partial_res,
+        rep.uncovered_text_strips,
+        rep.unit_outlier_bboxes,
+    )
+    assert "strip_ocr" in recovered.extractor
+    rec_text = " ".join(u.content_text for u in recovered.units)
+    assert "2000" in rec_text or "1500" in rec_text or "December" in rec_text
+    rep_after = evaluate_page_completeness(recovered, png_bytes, settings=settings)
+    assert rep_after.uncovered_text_strips == []
+    assert rep_after.garbled_unit_count == 0
+    assert rep_after.passed is True
+
+
+def test_borderless_table_guard_prevents_multicolumn_collapse_and_escalates(tmp_path: Path) -> None:
+    """2-col label+prose shaded tables assemble locally; >=3-col numeric tables refuse 2-col collapse and escalate."""
+    import numpy as np
+    import cv2
+    from src.extraction.extractors.docling_ext import DoclingLocalExtractor
+
+    img = Image.new("RGB", (1200, 1400), "white")
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([80, 220, 1120, 224], fill="black")
+    draw.rectangle([80, 520, 1120, 524], fill="black")
+    draw.rectangle([80, 260, 1120, 340], fill=(232, 232, 236))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+    gray = cv2.imdecode(np.frombuffer(png_bytes, np.uint8), cv2.IMREAD_GRAYSCALE)
+
+    # 1. True 2-column label + prose shaded layout -> builds clean 2x2 table
+    prose_2col_items = [
+        (100.0, 260.0, 260.0, 300.0, "Equitable Life", 0.99),
+        (100.0, 310.0, 260.0, 345.0, "Scheme (ELPS)", 0.99),
+        (360.0, 260.0, 1080.0, 300.0, "The scheme compensates eligible policyholders from 1992 to 2000.", 0.98),
+        (100.0, 400.0, 240.0, 440.0, "Oil and gas", 0.99),
+        (360.0, 400.0, 1080.0, 440.0, "Decommissioning Relief Deeds cover North Sea field claims.", 0.98),
+    ]
+    tbls_2col, _, unparsed_2col = DoclingLocalExtractor._extract_borderless_shaded_tables(
+        gray, prose_2col_items, 1200, 1400, extractor_name="docling_table"
+    )
+    assert unparsed_2col is False
+    assert len(tbls_2col) == 1
+    assert tbls_2col[0].col_count == 2
+    assert tbls_2col[0].row_count == 2
+
+    # 2. Multi-column (8-col) numeric financial statement table -> refuses 2-col collapse & escalates
+    fin_8col_items = [
+        (100.0, 260.0, 250.0, 295.0, "Balances at 1 April", 0.98),
+        (420.0, 260.0, 500.0, 295.0, "10,554", 0.98),
+        (560.0, 260.0, 620.0, 295.0, "171", 0.98),
+        (680.0, 260.0, 740.0, 295.0, "227", 0.98),
+        (800.0, 260.0, 880.0, 295.0, "11,734", 0.98),
+        (100.0, 340.0, 260.0, 375.0, "Provided in year", 0.98),
+        (420.0, 340.0, 500.0, 375.0, "596", 0.98),
+        (560.0, 340.0, 620.0, 375.0, "181", 0.98),
+        (680.0, 340.0, 740.0, 375.0, "8", 0.98),
+        (800.0, 340.0, 880.0, 375.0, "785", 0.98),
+    ]
+    tbls_multi, _, unparsed_multi = DoclingLocalExtractor._extract_borderless_shaded_tables(
+        gray, fin_8col_items, 1200, 1400, extractor_name="docling_table"
+    )
+    assert unparsed_multi is True
+    assert tbls_multi == []
+
+    # Completeness must flag unparsed_multicolumn_borderless_table for Azure/VLM escalation
+    res_multi = PageExtractionResult(
+        physical_page_num=1,
+        extractor="docling_table",
+        extractor_version="docling-table-test",
+        units=[
+            ExtractedUnit(
+                unit_type="text",
+                content_text=it[4],
+                bbox_json=BBox(x0=it[0], y0=it[1], x1=it[2], y1=it[3], coord_space="image_px", width=1200, height=1400),
+                confidence=it[5],
+                extractor="docling_table",
+            )
+            for it in fin_8col_items
+        ],
+        tables=[],
+        mean_confidence=0.98,
+        raw_metadata={"unparsed_multicolumn_table": True},
+    )
+    rep = evaluate_page_completeness(res_multi, png_bytes, settings=Settings(local_only=True, data_dir=tmp_path))
+    assert rep.needs_escalation is True
+    assert "table_anomaly" in rep.reasons
+    assert "unparsed_multicolumn_borderless_table" in rep.table_anomalies
+
+
+def test_detect_shifted_or_empty_column_and_note_exclusion() -> None:
+    """Spanning-header shifts / blank trailing columns flag anomaly; interior blank Note columns do not."""
+    from src.extraction.completeness import detect_table_or_chart_anomalies
+
+    # 1. Trailing column 100% blank (e.g., missed rightmost timeline / date column)
+    trailing_blank = ExtractedTable(
+        table_title="Summary Schedule",
+        flattened_headers=["Article", "Area", "2024-25", "2023-24", "Expected time period"],
+        rows_json=[
+            ["136", "Receivables", "106", "1,301", ""],
+            ["136", "Payables", "(99)", "(58)", ""],
+        ],
+        row_count=2,
+        col_count=5,
+    )
+    anoms_trailing = detect_table_or_chart_anomalies([trailing_blank], [])
+    assert any(a.startswith("shifted_or_empty_column:") for a in anoms_trailing)
+
+    # 2. Shifted column with auto-generated col_N header
+    shifted_auto_col = ExtractedTable(
+        flattened_headers=["Line", "2024-25 Plan", "Assets", "Liabilities", "col_5"],
+        rows_json=[
+            ["Total", "", "120", "(80)", "(40)"],
+            ["Net", "", "120", "(80)", "(40)"],
+        ],
+        row_count=2,
+        col_count=5,
+    )
+    anoms_shifted = detect_table_or_chart_anomalies([shifted_auto_col], [])
+    assert any(a.startswith("shifted_or_empty_column:") for a in anoms_shifted)
+
+    # 3. Valid interior Note column left blank must NOT falsely trigger anomaly
+    valid_blank_note = ExtractedTable(
+        flattened_headers=["Account", "Note", "2024-25", "2023-24"],
+        rows_json=[
+            ["Cash and deposits", "", "450", "410"],
+            ["Accruals", "", "(120)", "(95)"],
+        ],
+        row_count=2,
+        col_count=4,
+    )
+    anoms_note = detect_table_or_chart_anomalies([valid_blank_note], [])
+    assert not any(a.startswith("shifted_or_empty_column:") for a in anoms_note)
+
+
+def test_reconcile_colored_matrix_tables_recovers_gantt_spans(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OpenCV HSV + ruled-grid detection recovers exact colored bar spans and populates empty timeline columns."""
+    from src.extraction.extractors import colored_matrix
+
+    # Build a crisp 1400x700 PNG with left label cols + 6 narrow timeline cols + 2 bars + 2 legend swatches
+    img = Image.new("RGB", (1400, 700), "white")
+    draw = ImageDraw.Draw(img)
+
+    # Vertical grid lines: col0=[40..280], col1=[280..520], narrow timeline cols 520..1240 (120px each, 6 cols)
+    v_xs = [40, 280, 520, 640, 760, 880, 1000, 1120, 1240]
+    h_ys = [40, 100, 260, 320, 380, 490]
+
+    # Top spanning header row (y=40..100): left cols have vertical lines, timeline cols do NOT span y=40..100
+    for x in v_xs[:3] + [v_xs[-1]]:
+        draw.line([(x, h_ys[0]), (x, h_ys[-1])], fill="black", width=2)
+    # Sub-column vertical lines start at h_ys[1]=100 down to h_ys[-1]=490
+    for x in v_xs[3:-1]:
+        draw.line([(x, h_ys[1]), (x, h_ys[-1])], fill="black", width=2)
+    # Horizontal grid lines across full width
+    for y in h_ys:
+        draw.line([(v_xs[0], y), (v_xs[-1], y)], fill="black", width=2)
+
+    # Bar 1 (y=263..317): FVtPL asset (salmon/peach RGB) spanning cols 2025..2028 (x=523..997)
+    draw.rectangle([523, 263, 997, 317], fill=(240, 200, 186))
+    # Bar 2 (y=323..377): FVtPL liability (yellow/gold RGB) spanning cols 2025..2026 (x=523..757)
+    draw.rectangle([523, 323, 757, 377], fill=(251, 212, 112))
+
+    # Legend swatches in row y=380..490 + dark text strokes to the right of each swatch
+    draw.rectangle([535, 415, 625, 455], fill=(240, 200, 186))
+    draw.rectangle([635, 425, 745, 445], fill="black")
+    draw.rectangle([895, 415, 985, 455], fill=(251, 212, 112))
+    draw.rectangle([995, 425, 1105, 445], fill="black")
+
+    # Add simple text-like horizontal strokes inside header band (y=115..245) without exceeding vertical line height
+    for cx in v_xs[2:-1]:
+        draw.rectangle([cx + 45, 165, cx + 85, 185], fill="black")
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    years = iter(["2025", "2026", "2027", "2028", "2029", "2030"])
+    legend_labels = iter(["FVtPL asset", "FVtPL liability"])
+
+    def _fake_ocr(_ocr_obj, crop, *, rotate_vertical: bool = False) -> str:
+        if rotate_vertical:
+            return next(years, "2031")
+        # Legend crops have height ~36 (from 40px swatch) vs bar row height ~54 (from 60px bar row)
+        if crop.shape[0] < 45:
+            return next(legend_labels, "Legend")
+        return "row_cell"
+
+    monkeypatch.setattr(colored_matrix, "_get_rapidocr", lambda: object())
+    monkeypatch.setattr(colored_matrix, "_ocr_crop", _fake_ocr)
+
+    raw_res = PageExtractionResult(
+        physical_page_num=183,
+        extractor="vision_llm",
+        extractor_version="v1",
+        tables=[
+            ExtractedTable(
+                table_title="EU Financial Settlement – Summary",
+                flattened_headers=["Article", "SoFP Area", "2024-25", "Expected time period"],
+                rows_json=[
+                    ["136", "Receivables", "106", ""],
+                    ["136", "Payables", "(99)", ""],
+                    ["", "Total", "7", ""],
+                ],
+                row_count=3,
+                col_count=4,
+                extractor="vision_llm",
+            ),
+            ExtractedTable(
+                table_title="Expected time period",
+                flattened_headers=["x_axis", "series_name", "value"],
+                rows_json=[
+                    ["2026", "FVtPL asset", "136 Receivables"],
+                    ["2027", "FVtPL liability", "136 Payables"],
+                ],
+                row_count=2,
+                col_count=3,
+                extractor="vision_llm",
+            ),
+        ],
+    )
+
+    reconciled = colored_matrix.reconcile_colored_matrix_tables(png_bytes, raw_res)
+    primary = reconciled.tables[0]
+    chart = reconciled.tables[1]
+
+    assert primary.rows_json[0][3] == "2025-2028 (FVtPL asset)"
+    assert primary.rows_json[1][3] == "2025-2026 (FVtPL liability)"
+    assert primary.rows_json[2][3] == ""
+    assert chart.flattened_headers == ["category", "series_name", "value"]
+    assert chart.rows_json == [
+        ["136 - Receivables", "FVtPL asset", "2025-2028"],
+        ["136 - Payables", "FVtPL liability", "2025-2026"],
+    ]
+
+    # Case B: Expanded per-year columns in primary table collapse cleanly into 1 reconciled timeline column
+    years_b = iter(["2025", "2026", "2027", "2028", "2029", "2030"])
+    legend_b = iter(["FVtPL asset", "FVtPL liability"])
+
+    def _fake_ocr_b(_ocr_obj, crop, *, rotate_vertical: bool = False) -> str:
+        if rotate_vertical:
+            return next(years_b, "2031")
+        if crop.shape[0] < 45:
+            return next(legend_b, "Legend")
+        return "row_cell"
+
+    monkeypatch.setattr(colored_matrix, "_ocr_crop", _fake_ocr_b)
+    expanded_res = PageExtractionResult(
+        physical_page_num=183,
+        extractor="vision_llm",
+        extractor_version="v1",
+        tables=[
+            ExtractedTable(
+                table_title="EU Financial Settlement – Summary",
+                flattened_headers=[
+                    "Article",
+                    "SoFP Area",
+                    "2024-25",
+                    "Expected time period 2025",
+                    "Expected time period 2026",
+                    "Expected time period 2027",
+                    "Expected time period 2028",
+                    "Expected time period 2029",
+                    "Expected time period 2030",
+                ],
+                rows_json=[
+                    ["136", "Receivables", "106", "FVtPL asset", "", "FVtPL asset", "", "", ""],
+                    ["136", "Payables", "(99)", "", "FVtPL liability", "", "", "", ""],
+                    ["", "Total", "7", "", "", "", "", "", ""],
+                ],
+                row_count=3,
+                col_count=9,
+                extractor="vision_llm",
+            )
+        ],
+    )
+    reconciled_b = colored_matrix.reconcile_colored_matrix_tables(png_bytes, expanded_res)
+    assert len(reconciled_b.tables) == 2
+    assert reconciled_b.tables[0].flattened_headers == [
+        "Article",
+        "SoFP Area",
+        "2024-25",
+        "Expected time period",
+    ]
+    assert reconciled_b.tables[0].rows_json[0][3] == "2025-2028 (FVtPL asset)"
+    assert reconciled_b.tables[0].rows_json[1][3] == "2025-2026 (FVtPL liability)"
+    assert reconciled_b.tables[1].rows_json == [
+        ["136 - Receivables", "FVtPL asset", "2025-2028"],
+        ["136 - Payables", "FVtPL liability", "2025-2026"],
+    ]
+
+    # Case B2: Expanded bare-year columns (without prefix) also collapse cleanly
+    years_b2 = iter(["2025", "2026", "2027", "2028", "2029", "2030"])
+    legend_b2 = iter(["FVtPL asset", "FVtPL liability"])
+    monkeypatch.setattr(
+        colored_matrix,
+        "_ocr_crop",
+        lambda _o, c, *, rotate_vertical=False: (
+            next(years_b2, "2031") if rotate_vertical else (next(legend_b2, "Legend") if c.shape[0] < 45 else "row")
+        ),
+    )
+    bare_expanded_res = PageExtractionResult(
+        physical_page_num=183,
+        extractor="vision_llm",
+        extractor_version="v1",
+        tables=[
+            ExtractedTable(
+                table_title="Expected time period for receipt/payment",
+                flattened_headers=["category", "series_name", "value"],
+                rows_json=[["dummy", "FVtPL asset", "2025"]],
+                row_count=1,
+                col_count=3,
+                extractor="vision_llm",
+            ),
+            ExtractedTable(
+                table_title="EU Financial Settlement – Summary",
+                flattened_headers=["Article", "SoFP Area", "2024-25", "2025", "2026", "2027", "2028", "2029", "2030"],
+                rows_json=[
+                    ["136", "Receivables", "106", "FVtPL asset", "", "", "", "", ""],
+                    ["136", "Provision", "(99)", "FVtPL liability", "", "", "", "", ""],
+                    ["", "Total", "7", "", "", "", "", "", ""],
+                ],
+                row_count=3,
+                col_count=9,
+                extractor="vision_llm",
+            ),
+        ],
+    )
+    reconciled_b2 = colored_matrix.reconcile_colored_matrix_tables(png_bytes, bare_expanded_res)
+    assert len(reconciled_b2.tables) == 2
+    assert reconciled_b2.tables[0].flattened_headers == [
+        "Article",
+        "SoFP Area",
+        "2024-25",
+        "Expected time period for receipt/payment",
+    ]
+    assert reconciled_b2.tables[0].rows_json[0][2] == "106"
+    assert reconciled_b2.tables[0].rows_json[1][2] == "(99)"
+    assert reconciled_b2.tables[0].rows_json[1][3] == "2025-2026 (FVtPL liability)"
+    assert reconciled_b2.tables[1].rows_json[1] == ["136 - Provision", "FVtPL liability", "2025-2026"]
+
+

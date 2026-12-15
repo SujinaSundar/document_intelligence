@@ -24,6 +24,10 @@ class CompletenessReport(BaseModel):
     extracted_chars: int = 0
     mean_confidence: float = 0.0
     table_anomalies: list[str] = Field(default_factory=list)
+    uncovered_text_strips: list[list[int]] = Field(default_factory=list)
+    low_conf_outlier_count: int = 0
+    garbled_unit_count: int = 0
+    unit_outlier_bboxes: list[list[int]] = Field(default_factory=list)
 
 
 _PLACEHOLDER_PREFIXES = (
@@ -106,6 +110,39 @@ def detect_table_or_chart_anomalies(
                     f"sparse_generic_header_table:table_{idx} (empty={empty_ratio:.0%}, generic_headers={blank_or_generic}/{len(headers)})"
                 )
 
+        # Rule 2b: Spanning-header column shift or truncated trailing column (>= 3 cols, >= 2 rows)
+        if col_count >= 3 and row_count >= 2 and rows:
+            empty_cols = [
+                c_idx
+                for c_idx in range(col_count)
+                if all(
+                    (c_idx >= len(r) or not str(r[c_idx] if r[c_idx] is not None else "").strip())
+                    for r in rows
+                )
+            ]
+            non_note_empty_cols = [
+                c_idx
+                for c_idx in empty_cols
+                if not (
+                    c_idx < col_count - 1
+                    and c_idx < len(headers)
+                    and str(headers[c_idx] or "").strip().lower()
+                    in {"note", "notes", "ref", "reference"}
+                )
+            ]
+            has_auto_col_header = any(
+                _GENERIC_HEADER_RE.match(str(h or "").strip()) for h in headers
+            )
+            trailing_col_empty = (col_count - 1) in non_note_empty_cols
+            if (
+                trailing_col_empty
+                or len(non_note_empty_cols) >= 2
+                or (bool(non_note_empty_cols) and has_auto_col_header)
+            ):
+                anomalies.append(
+                    f"shifted_or_empty_column:table_{idx} (empty_cols={non_note_empty_cols}/{col_count})"
+                )
+
     # Rule 3: High-vector figure/chart region with unstructured axis/label fragments
     vector_count = int(_field(profile, "vector_drawing_count", 0) or 0)
     page_type = str(_field(profile, "page_type", "") or "").lower()
@@ -147,6 +184,119 @@ def has_degenerate_table_or_chart_anomaly(
 ) -> bool:
     """Return True when extracted tables/units indicate a flattened chart or degenerate sparse table."""
     return bool(detect_table_or_chart_anomalies(tables, units, profile=profile))
+
+
+_NUMERIC_CELL_RE = re.compile(r"^[\$£€\d.,/%()+–—-]+$")
+
+
+def _find_uncovered_text_strips(
+    ink_mask: np.ndarray,
+    covered_mask: np.ndarray,
+) -> list[list[int]]:
+    """Detect missed horizontal text-line bands outside covered bounding boxes."""
+    img_h, img_w = ink_mask.shape[:2]
+    if img_h < 40 or img_w < 80:
+        return []
+
+    # Exclude pixels immediately adjacent to covered boxes (anti-aliased halos) and outer borders
+    covered_expanded = cv2.dilate(
+        covered_mask.astype(np.uint8),
+        np.ones((5, 9), dtype=np.uint8),
+        iterations=1,
+    ) > 0
+    uncovered = (ink_mask & (~covered_expanded)).astype(np.uint8) * 255
+
+    margin_y = max(4, int(img_h * 0.02))
+    margin_x = max(4, int(img_w * 0.02))
+    uncovered[:margin_y, :] = 0
+    uncovered[-margin_y:, :] = 0
+    uncovered[:, :margin_x] = 0
+    uncovered[:, -margin_x:] = 0
+
+    if int(uncovered.sum()) == 0:
+        return []
+
+    # Subtract thin full-width horizontal/vertical rules and thick solid blocks so only glyph bands remain
+    h_rule = cv2.morphologyEx(
+        uncovered,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (max(40, img_w // 8), 1)),
+    )
+    v_rule = cv2.morphologyEx(
+        uncovered,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(40, img_h // 10))),
+    )
+    solid_block = cv2.morphologyEx(
+        uncovered,
+        cv2.MORPH_OPEN,
+        np.ones((max(18, img_h // 120), max(18, img_w // 100)), dtype=np.uint8),
+    )
+    glyph_only = cv2.subtract(uncovered, cv2.add(cv2.add(h_rule, v_rule), solid_block))
+
+    # Connect characters horizontally into line strips
+    horz_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(16, img_w // 90), 3))
+    grouped = cv2.dilate(glyph_only, horz_kernel, iterations=1)
+    contours, _ = cv2.findContours(grouped, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    min_h = max(8, int(img_h * 0.004))
+    max_h = max(60, int(img_h * 0.045))
+    min_w = max(50, int(img_w * 0.08))
+
+    strips: list[list[int]] = []
+    for cnt in contours:
+        x, y, w, h = cv2.boundingRect(cnt)
+        if h < min_h or h > max_h or w < min_w:
+            continue
+        roi = (glyph_only[y : y + h, x : x + w] > 0)
+        density = float(roi.mean())
+        if density < 0.025 or density > 0.58:
+            continue
+        col_active = roi.any(axis=0).astype(np.int8)
+        transitions = int(np.sum(np.abs(np.diff(col_active))))
+        if transitions < 8:
+            continue
+        strips.append([int(x), int(y), int(x + w), int(y + h)])
+
+    strips.sort(key=lambda b: (b[1], b[0]))
+    return strips[:20]
+
+
+def _detect_unit_quality_outliers(
+    units: Iterable[Any],
+    *,
+    img_w: int,
+    img_h: int,
+    conf_threshold: float,
+) -> tuple[int, int, list[list[int]]]:
+    """Count per-unit low-confidence or garbled-punctuation outliers and collect their image bboxes."""
+    low_conf = 0
+    garbled = 0
+    bboxes: list[list[int]] = []
+    for u in units:
+        txt = str(_field(u, "content_text", "") or "")
+        if _is_placeholder_text(txt):
+            continue
+        stripped = "".join(txt.split())
+        if len(stripped) < 3:
+            continue
+        conf = float(_field(u, "confidence", 1.0) or 0.0)
+        alnum = sum(1 for ch in stripped if ch.isalnum())
+        alnum_ratio = alnum / max(1, len(stripped))
+        is_num_cell = any(ch.isdigit() for ch in stripped) and bool(_NUMERIC_CELL_RE.match(stripped))
+        is_garbled = len(stripped) >= 4 and alnum_ratio < 0.35 and not is_num_cell
+        is_low_conf = conf < conf_threshold
+
+        if is_garbled:
+            garbled += 1
+        if is_low_conf:
+            low_conf += 1
+        if is_garbled or is_low_conf:
+            bb = _field(u, "bbox_json", None)
+            if bb is not None and hasattr(bb, "to_image_px"):
+                x0, y0, x1, y1 = bb.to_image_px(img_w, img_h)
+                bboxes.append([int(x0), int(y0), int(x1), int(y1)])
+    return low_conf, garbled, bboxes
 
 
 def evaluate_page_completeness(
@@ -269,6 +419,8 @@ def evaluate_page_completeness(
 
     # (c) Table integrity anomalies + chart/degenerate-table escalation gate
     if result.extractor != "vision_llm":
+        if result.raw_metadata.get("unparsed_multicolumn_table"):
+            table_anomalies.append("unparsed_multicolumn_borderless_table")
         degenerate_anomalies = detect_table_or_chart_anomalies(
             result.tables, result.units, profile=profile
         )
@@ -296,6 +448,24 @@ def evaluate_page_completeness(
     if has_uninterpreted_visual:
         reasons.append("figure_or_chart_region")
 
+    uncovered_text_strips: list[list[int]] = []
+    low_conf_outliers = 0
+    garbled_units = 0
+    outlier_bboxes: list[list[int]] = []
+    if result.extractor != "vision_llm":
+        uncovered_text_strips = _find_uncovered_text_strips(ink_mask, covered_mask)
+        if uncovered_text_strips:
+            reasons.append("uncovered_text_strip")
+
+        low_conf_outliers, garbled_units, outlier_bboxes = _detect_unit_quality_outliers(
+            result.units,
+            img_w=img_w,
+            img_h=img_h,
+            conf_threshold=cfg.unit_outlier_confidence_threshold,
+        )
+        if garbled_units >= 1 or low_conf_outliers >= 1:
+            reasons.append("unit_low_conf_or_garble")
+
     needs_escalation = len(reasons) > 0
     return CompletenessReport(
         passed=not needs_escalation,
@@ -306,4 +476,8 @@ def evaluate_page_completeness(
         extracted_chars=extracted_chars,
         mean_confidence=result.mean_confidence,
         table_anomalies=table_anomalies,
+        uncovered_text_strips=uncovered_text_strips,
+        low_conf_outlier_count=low_conf_outliers,
+        garbled_unit_count=garbled_units,
+        unit_outlier_bboxes=outlier_bboxes,
     )

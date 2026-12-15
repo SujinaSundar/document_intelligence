@@ -9,7 +9,7 @@ from uuid import UUID
 import typer
 
 from src.config import get_settings
-from src.db.connection import apply_schema, get_connection
+from src.db.connection import apply_schema, close_pools, get_connection, pooled_connection
 from src.db.repository import (
     get_thread_sources,
     ingest_eml_payloads,
@@ -17,9 +17,11 @@ from src.db.repository import (
     verify_readback,
 )
 from src.evaluate import EvalCase, run_benchmark_from_files
+from src.jobs.queue import JobQueue
 from src.qa.retriever import HybridRetriever
 from src.qa.verifier import QAPipeline
 from src.telemetry import TelemetryLogger
+from src.worker import JobWorker
 
 app = typer.Typer(
     name="email-intel",
@@ -184,6 +186,35 @@ def cmd_retry_needs_review(
             conn.commit()
 
     typer.echo(report.model_dump_json(indent=2))
+
+
+@app.command("worker")
+def cmd_worker(
+    once: bool = typer.Option(False, "--once", help="Process at most one ready job and exit"),
+) -> None:
+    """Run the PostgreSQL-backed durable async job worker."""
+    cfg = get_settings()
+    apply_schema(settings=cfg)
+    worker = JobWorker(settings=cfg)
+    try:
+        if once:
+            job = worker.process_one()
+            typer.echo(job.model_dump_json(indent=2) if job else json.dumps({"processed": None}))
+        else:
+            worker.run_forever()
+    finally:
+        close_pools()
+
+
+@app.command("job-status")
+def cmd_job_status(
+    job_id: UUID = typer.Argument(..., help="Target job UUID"),
+) -> None:
+    """Print durable job status and per-page checkpoint progress."""
+    cfg = get_settings()
+    with pooled_connection(cfg) as conn:
+        job = JobQueue(cfg).get_job(conn, job_id)
+    typer.echo(job.model_dump_json(indent=2))
 
 
 if __name__ == "__main__":

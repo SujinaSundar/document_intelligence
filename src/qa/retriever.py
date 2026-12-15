@@ -18,10 +18,17 @@ from src.indexing.embedder import BGEEmbedder, _format_pgvector
 from src.qa.thread_resolver import ActiveConstraint
 from src.telemetry import StageTimer, TelemetryLogger
 
-_ID_RE = re.compile(r"\b[A-Z]{1,6}[-_]\d[\w-]*\b")
+_ID_RE = re.compile(r"\b[A-Z][A-Z0-9]{0,7}[-_][A-Z0-9_-]*\d[\w-]*\b")
+_COMPOUND_LABEL_RE = re.compile(
+    r"\b(?:Figure|Table|Note|Plan|Annex|Appendix|Section|Chart|Schedule|Exhibit|Item|Clause|Part|Option|Tier|Phase|Step|Band)\s+(?:[A-Z]|\d+(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _PHONE_RE = re.compile(r"(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}")
-_MONEY_NUM_RE = re.compile(r"\$?\d[\d,]*(?:\.\d+)?%?")
+_MONEY_NUM_RE = re.compile(r"[$£€]?\d[\d,]*(?:\.\d+)?%?")
+_POSITIONAL_FINAL_RE = re.compile(r"\b(?:final|last)\s+page\b", re.IGNORECASE)
+_POSITIONAL_FIRST_RE = re.compile(r"\bfirst\s+page\b", re.IGNORECASE)
+_POSITIONAL_PAGE_NUM_RE = re.compile(r"\bpage\s+(\d{1,5})\b", re.IGNORECASE)
 _WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,}")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _EMAIL_INTENT_RE = re.compile(
@@ -57,6 +64,8 @@ class ParentTableContext(BaseModel):
     markdown_text: str = ""
     detected_unit: str | None = None
     integrity_status: str = "valid"
+    logical_table_id: UUID | None = None
+    segment_order: int | None = None
 
 
 class FootnoteContext(BaseModel):
@@ -126,18 +135,69 @@ def _get_reranker(model_name: str) -> TextCrossEncoder:
     return TextCrossEncoder(model_name=model_name)
 
 
+def _is_specific_numeric_token(val: str) -> bool:
+    """Reject standalone 1-2 digit bare integers while keeping currency, decimals, %, and >=3-digit numbers."""
+    digits_only = re.sub(r"\D", "", val)
+    if not digits_only:
+        return False
+    has_currency = any(ch in val for ch in "$£€")
+    has_decimal = "." in val
+    has_percent = val.endswith("%")
+    return has_currency or has_decimal or has_percent or len(digits_only) >= 3
+
+
 def extract_exact_lookup_tokens(query: str) -> list[str]:
-    """Extract exact identifiers, financial literals, and contact strings from a query."""
+    """Extract compound labels, IDs, contacts, currency/decimals, and >=3-digit figures (never bare 1-2 digit ints)."""
     tokens: list[str] = []
-    for pattern in (_ID_RE, _EMAIL_RE, _PHONE_RE, _MONEY_NUM_RE):
+    occupied_spans: list[tuple[int, int]] = []
+
+    def _overlaps_occupied(start: int, end: int) -> bool:
+        return any(not (end <= s or start >= e) for s, e in occupied_spans)
+
+    def _append(tok: str) -> None:
+        if tok and tok not in tokens:
+            tokens.append(tok)
+
+    for pattern in (_COMPOUND_LABEL_RE, _ID_RE, _EMAIL_RE, _PHONE_RE):
         for m in pattern.finditer(query):
-            val = m.group(0).strip()
-            if val and val not in tokens:
-                tokens.append(val)
-                stripped = val.replace(",", "").lstrip("$€£")
-                if stripped and stripped != val and stripped not in tokens:
-                    tokens.append(stripped)
+            val = re.sub(r"\s+", " ", m.group(0).strip())
+            if val:
+                _append(val)
+                occupied_spans.append(m.span())
+
+    for m in _MONEY_NUM_RE.finditer(query):
+        if _overlaps_occupied(*m.span()):
+            continue
+        val = m.group(0).strip()
+        if not val or not _is_specific_numeric_token(val):
+            continue
+        _append(val)
+        stripped = val.replace(",", "").lstrip("$£€")
+        if stripped and stripped != val and _is_specific_numeric_token(stripped):
+            _append(stripped)
     return tokens
+
+
+def _exact_token_to_pg_regex(token: str) -> str:
+    """Convert an exact token into a case-insensitive PostgreSQL POSIX word-boundary regex."""
+    parts = [re.escape(part) for part in re.split(r"\s+", token.strip()) if part]
+    body = r"\s+".join(parts)
+    prefix = r"\m" if token[0].isalnum() else r"(?:^|[^A-Za-z0-9_])"
+    suffix = r"\M" if token[-1].isalnum() else r"(?:$|[^A-Za-z0-9_])"
+    return f"{prefix}{body}{suffix}"
+
+
+def extract_positional_page_cues(query: str) -> tuple[bool, list[int]]:
+    """Detect generic positional page references: ('final'/'last page', explicit page numbers)."""
+    wants_final = bool(_POSITIONAL_FINAL_RE.search(query))
+    pages: list[int] = []
+    if _POSITIONAL_FIRST_RE.search(query):
+        pages.append(1)
+    for m in _POSITIONAL_PAGE_NUM_RE.finditer(query):
+        page_num = int(m.group(1))
+        if page_num >= 1 and page_num not in pages:
+            pages.append(page_num)
+    return wants_final, pages
 
 
 def _build_or_tsquery(query: str) -> str:
@@ -364,15 +424,22 @@ class HybridRetriever:
                 source_id=source_id,
             )
 
-            # 1. Gather ranked candidate lists from all 4 signals
+            # 1. Gather ranked candidate lists from all 4 signals + optional positional page cues
             dense_rows = self._dense_search(conn, query, scope_clause, scope_params, limit=pool_k)
             tsv_rows = self._tsvector_search(conn, query, scope_clause, scope_params, limit=pool_k)
             trgm_rows = self._trgm_search(conn, query, scope_clause, scope_params, limit=pool_k)
             exact_rows = self._exact_lookup_search(conn, query, scope_clause, scope_params, limit=pool_k)
+            pos_rows = self._positional_search(conn, query, scope_clause, scope_params, limit=pool_k)
 
             # 2. Merge via Reciprocal Rank Fusion (RRF)
             rrf_k = 60.0
-            weights = {"dense": 1.0, "tsvector": 1.0, "trgm": 0.85, "exact": 1.35}
+            weights = {
+                "dense": 1.0,
+                "tsvector": 1.0,
+                "trgm": 0.85,
+                "exact": 1.35,
+                "positional": 1.50,
+            }
             candidates: dict[str, dict[str, Any]] = {}
             scores: dict[str, float] = {}
             signals: dict[str, list[str]] = {}
@@ -382,6 +449,7 @@ class HybridRetriever:
                 ("tsvector", tsv_rows),
                 ("trgm", trgm_rows),
                 ("exact", exact_rows),
+                ("positional", pos_rows),
             ):
                 w = weights[sig_name]
                 for rank, row in enumerate(rows, start=1):
@@ -454,11 +522,20 @@ class HybridRetriever:
             ordered_cids = sorted(filtered_cids, key=lambda c: adjusted_scores[c], reverse=True)
 
             # Reserve majority of rerank slots for PDF chunks when PDFs are present & query isn't email-specific,
-            # and strictly cap bge-reranker-base to top 20 candidates.
+            # ensure positional-cue chunks enter the rerank pool when requested, and strictly cap to <= 20.
+            pos_pool = [c for c in ordered_cids if "positional" in signals.get(c, ())]
+            reserved_pos = pos_pool[: min(len(pos_pool), 4)]
             if has_pdf_chunks and not is_email_intent:
                 pdf_pool = [c for c in ordered_cids if candidates[c].get("chunk_type") != "email_message"]
                 min_pdf_rerank = min(len(pdf_pool), max(1, math.ceil(_MAX_RERANK_CANDIDATES * 0.8)))
-                rerank_cids = pdf_pool[:min_pdf_rerank]
+                rerank_cids = list(reserved_pos)
+                already_pos = set(rerank_cids)
+                for c in pdf_pool:
+                    if len(rerank_cids) >= min_pdf_rerank:
+                        break
+                    if c not in already_pos:
+                        rerank_cids.append(c)
+                        already_pos.add(c)
                 remaining_needed = _MAX_RERANK_CANDIDATES - len(rerank_cids)
                 if remaining_needed > 0:
                     already = set(rerank_cids)
@@ -466,7 +543,7 @@ class HybridRetriever:
                     rerank_cids.extend(rest[:remaining_needed])
                 rerank_cids = rerank_cids[:_MAX_RERANK_CANDIDATES]
             else:
-                rerank_cids = ordered_cids[:_MAX_RERANK_CANDIDATES]
+                rerank_cids = list(dict.fromkeys([*reserved_pos, *ordered_cids]))[:_MAX_RERANK_CANDIDATES]
 
             # 4. Local cross-encoder reranking (BAAI/bge-reranker-base, capped to <= 20 candidates)
             rerank_scores: dict[str, float] = {}
@@ -481,7 +558,9 @@ class HybridRetriever:
                 )
 
             def _final_rank_key(cid: str) -> tuple[int, float]:
-                exact_bonus = 0.25 if "exact" in signals.get(cid, ()) else 0.0
+                sig_list = signals.get(cid, ())
+                exact_bonus = 0.25 if "exact" in sig_list else 0.0
+                pos_bonus = 0.50 if "positional" in sig_list else 0.0
                 c_delta = constraint_delta.get(cid, 0.0)
                 echo_penalty = 0.0
                 if has_pdf_chunks and not is_email_intent and candidates[cid].get("chunk_type") == "email_message":
@@ -490,9 +569,14 @@ class HybridRetriever:
                 if cid in rerank_scores:
                     return (
                         1,
-                        rerank_scores[cid] + (adjusted_scores[cid] * 2.0) + exact_bonus + c_delta - echo_penalty,
+                        rerank_scores[cid]
+                        + (adjusted_scores[cid] * 2.0)
+                        + exact_bonus
+                        + pos_bonus
+                        + c_delta
+                        - echo_penalty,
                     )
-                return (0, adjusted_scores[cid] + exact_bonus + c_delta - echo_penalty)
+                return (0, adjusted_scores[cid] + exact_bonus + pos_bonus + c_delta - echo_penalty)
 
             # Sort candidate pool by final rank, then enforce >= 80% non-email slots when applicable
             rank_pool = list(dict.fromkeys([*rerank_cids, *ordered_cids[: max(top_k, pool_k)]]))
@@ -586,6 +670,25 @@ class HybridRetriever:
                         linked_footnotes=linked_fns,
                     )
                 )
+
+            # Expand sibling segments belonging to matched multi-page logical tables within token budget
+            matched_logical_ids = [
+                t.logical_table_id
+                for t in seen_tables.values()
+                if t.logical_table_id is not None
+            ]
+            if matched_logical_ids and seen_tables_chars < _MAX_TOTAL_TABLES_CHARS:
+                sib_tables = self._fetch_logical_sibling_tables(conn, matched_logical_ids)
+                for sib_tbl in sib_tables:
+                    sib_id_str = str(sib_tbl.table_id)
+                    if sib_id_str in seen_tables or seen_tables_chars >= _MAX_TOTAL_TABLES_CHARS:
+                        continue
+                    remaining_chars = _MAX_TOTAL_TABLES_CHARS - seen_tables_chars
+                    bounded_sib = _cap_parent_table_context(sib_tbl, max_chars=remaining_chars)
+                    if not bounded_sib.markdown_text:
+                        continue
+                    seen_tables[sib_id_str] = bounded_sib
+                    seen_tables_chars += len(bounded_sib.markdown_text)
 
         return RetrievalResult(
             query=query,
@@ -779,26 +882,89 @@ class HybridRetriever:
         tokens = extract_exact_lookup_tokens(query)
         if not tokens:
             return []
-        like_clauses = " OR ".join(
-            "(c.content_text ILIKE %s OR regexp_replace(c.content_text, ',', '', 'g') ILIKE %s)"
-            for _ in tokens
+        patterns = [_exact_token_to_pg_regex(tok) for tok in tokens]
+        match_exprs = [
+            "(CASE WHEN (c.content_text ~* %s OR regexp_replace(c.content_text, ',', '', 'g') ~* %s) THEN 1 ELSE 0 END)"
+            for _ in patterns
+        ]
+        match_count_sql = " + ".join(match_exprs)
+        regex_clauses = " OR ".join(
+            "(c.content_text ~* %s OR regexp_replace(c.content_text, ',', '', 'g') ~* %s)"
+            for _ in patterns
         )
-        like_params: list[Any] = []
-        for tok in tokens:
-            pat = f"%{tok}%"
-            like_params.extend([pat, pat])
+        score_params: list[Any] = []
+        filter_params: list[Any] = []
+        for pat in patterns:
+            score_params.extend([pat, pat])
+            filter_params.extend([pat, pat])
 
         return conn.execute(
             f"""
             SELECT c.chunk_id, c.thread_id, c.source_id, c.physical_page_num,
                    c.chunk_type, c.parent_table_id, c.content_text, c.metadata_json,
-                   s.attachment_filename
+                   s.attachment_filename,
+                   ({match_count_sql})::float AS score
             FROM chunks c
             LEFT JOIN sources s ON s.source_id = c.source_id
-            WHERE {scope_clause} AND ({like_clauses})
+            WHERE {scope_clause} AND ({regex_clauses})
+            ORDER BY score DESC,
+                     (c.chunk_type <> 'email_message') DESC,
+                     c.physical_page_num ASC NULLS LAST,
+                     c.chunk_id ASC
             LIMIT %s
             """,
-            (*scope_params, *like_params, limit),
+            (*score_params, *scope_params, *filter_params, limit),
+        ).fetchall()
+
+    @staticmethod
+    def _positional_search(
+        conn: psycopg.Connection,
+        query: str,
+        scope_clause: str,
+        scope_params: list[Any],
+        *,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        wants_final, explicit_pages = extract_positional_page_cues(query)
+        if not wants_final and not explicit_pages:
+            return []
+
+        pos_conditions: list[str] = []
+        pos_params: list[Any] = []
+        if wants_final:
+            pos_conditions.append(
+                """
+                c.physical_page_num = (
+                    SELECT MAX(c2.physical_page_num)
+                    FROM chunks c2
+                    WHERE c2.source_id = c.source_id
+                      AND c2.physical_page_num IS NOT NULL
+                )
+                """
+            )
+        if explicit_pages:
+            pos_conditions.append("c.physical_page_num = ANY(%s::int[])")
+            pos_params.append(explicit_pages)
+
+        pos_where = " OR ".join(pos_conditions)
+        return conn.execute(
+            f"""
+            SELECT c.chunk_id, c.thread_id, c.source_id, c.physical_page_num,
+                   c.chunk_type, c.parent_table_id, c.content_text, c.metadata_json,
+                   s.attachment_filename,
+                   1.0::float AS score
+            FROM chunks c
+            LEFT JOIN sources s ON s.source_id = c.source_id
+            WHERE {scope_clause}
+              AND c.source_id IS NOT NULL
+              AND c.physical_page_num IS NOT NULL
+              AND ({pos_where})
+            ORDER BY c.physical_page_num DESC,
+                     (c.chunk_type = 'table_row_group') DESC,
+                     c.chunk_id ASC
+            LIMIT %s
+            """,
+            (*scope_params, *pos_params, limit),
         ).fetchall()
 
     def _rerank_candidates(
@@ -839,10 +1005,12 @@ class HybridRetriever:
         unique_ids = [str(tid) for tid in dict.fromkeys(table_ids)]
         rows = conn.execute(
             """
-            SELECT table_id, source_id, physical_page_num, table_title,
-                   flattened_headers, rows_json, markdown_text, detected_unit, integrity_status
-            FROM structured_tables
-            WHERE table_id = ANY(%s::uuid[])
+            SELECT st.table_id, st.source_id, st.physical_page_num, st.table_title,
+                   st.flattened_headers, st.rows_json, st.markdown_text, st.detected_unit,
+                   st.integrity_status, st.logical_table_id, ts.segment_order
+            FROM structured_tables st
+            LEFT JOIN table_segments ts ON ts.table_id = st.table_id
+            WHERE st.table_id = ANY(%s::uuid[])
             """,
             (unique_ids,),
         ).fetchall()
@@ -864,8 +1032,55 @@ class HybridRetriever:
                 markdown_text=str(r["markdown_text"] or ""),
                 detected_unit=r["detected_unit"],
                 integrity_status=str(r["integrity_status"] or "valid"),
+                logical_table_id=UUID(str(r["logical_table_id"])) if r.get("logical_table_id") else None,
+                segment_order=int(r["segment_order"]) if r.get("segment_order") is not None else None,
             )
             out[str(tbl.table_id)] = tbl
+        return out
+
+    @staticmethod
+    def _fetch_logical_sibling_tables(
+        conn: psycopg.Connection,
+        logical_table_ids: list[UUID],
+    ) -> list[ParentTableContext]:
+        if not logical_table_ids:
+            return []
+        unique_lids = [str(lid) for lid in dict.fromkeys(logical_table_ids)]
+        rows = conn.execute(
+            """
+            SELECT st.table_id, st.source_id, st.physical_page_num, st.table_title,
+                   st.flattened_headers, st.rows_json, st.markdown_text, st.detected_unit,
+                   st.integrity_status, st.logical_table_id, ts.segment_order
+            FROM table_segments ts
+            JOIN structured_tables st ON st.table_id = ts.table_id
+            WHERE ts.logical_table_id = ANY(%s::uuid[])
+            ORDER BY ts.logical_table_id, ts.segment_order ASC
+            """,
+            (unique_lids,),
+        ).fetchall()
+        out: list[ParentTableContext] = []
+        for r in rows:
+            headers = r["flattened_headers"]
+            if isinstance(headers, str):
+                headers = json.loads(headers)
+            data_rows = r["rows_json"]
+            if isinstance(data_rows, str):
+                data_rows = json.loads(data_rows)
+            out.append(
+                ParentTableContext(
+                    table_id=UUID(str(r["table_id"])),
+                    source_id=UUID(str(r["source_id"])),
+                    physical_page_num=int(r["physical_page_num"]),
+                    table_title=r["table_title"],
+                    flattened_headers=list(headers or []),
+                    rows_json=[[str(c) for c in row] for row in (data_rows or [])],
+                    markdown_text=str(r["markdown_text"] or ""),
+                    detected_unit=r["detected_unit"],
+                    integrity_status=str(r["integrity_status"] or "valid"),
+                    logical_table_id=UUID(str(r["logical_table_id"])) if r.get("logical_table_id") else None,
+                    segment_order=int(r["segment_order"]) if r.get("segment_order") is not None else None,
+                )
+            )
         return out
 
     @staticmethod
@@ -887,11 +1102,13 @@ class HybridRetriever:
         source_ids = list({p[0] for p in pages})
         rows = conn.execute(
             """
-            SELECT unit_id, source_id, physical_page_num, content_text
-            FROM extracted_units
-            WHERE source_id = ANY(%s::uuid[])
-              AND unit_type = 'footnote'
-            ORDER BY physical_page_num, unit_id
+            SELECT eu.unit_id, eu.source_id, eu.physical_page_num, eu.content_text
+            FROM extracted_units eu
+            LEFT JOIN extraction_runs er ON er.run_id = eu.extraction_run_id
+            WHERE eu.source_id = ANY(%s::uuid[])
+              AND eu.unit_type = 'footnote'
+              AND (eu.extraction_run_id IS NULL OR er.is_current = TRUE)
+            ORDER BY eu.physical_page_num, eu.unit_id
             """,
             (source_ids,),
         ).fetchall()

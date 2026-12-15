@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import Any, Literal
@@ -18,10 +19,37 @@ from src.intake.malware_scanner import MalwareScanError, ScanReceipt
 from src.telemetry import StageTimer, TelemetryLogger
 
 PageType = Literal["digital", "scanned", "vector_outlined", "hybrid"]
+CanonicalRegionType = Literal[
+    "native_prose",
+    "vector_outlined_text",
+    "ruled_table",
+    "borderless_shaded_table",
+    "chart_or_figure",
+    "embedded_raster_text",
+    "header_footer_footnote",
+]
+
+
+class CanonicalRegion(BaseModel):
+    """Pre-identified canonical layout object within a page normalized to [0, 1]."""
+
+    region_id: str
+    region_type: CanonicalRegionType
+    bbox_norm: list[float] = Field(min_length=4, max_length=4)
+    recommended_parser: Literal[
+        "pymupdf",
+        "docling_fast",
+        "docling_table",
+        "azure_layout",
+        "vision_llm",
+        "strip_ocr",
+    ]
+    fallback_chain: list[str] = Field(default_factory=list)
+    signals: dict[str, Any] = Field(default_factory=dict)
 
 
 class PageProfile(BaseModel):
-    """Measured physical signals for a single PDF page (1-indexed)."""
+    """Measured physical signals and canonical layout regions for a single PDF page (1-indexed)."""
 
     physical_page_num: int = Field(ge=1)
     page_type: PageType
@@ -32,6 +60,7 @@ class PageProfile(BaseModel):
     orientation_angle: Literal[0, 90, 180, 270] = 0
     mixed_native_image: bool = False
     has_table_signals: bool = False
+    canonical_objects: list[CanonicalRegion] = Field(default_factory=list)
     status: str = "pending"
 
 
@@ -308,6 +337,343 @@ def _detect_raster_table_grid(gray_thumb: np.ndarray | None) -> bool:
     return False
 
 
+def _clamp_norm_box(x0: float, y0: float, x1: float, y1: float) -> list[float]:
+    nx0 = max(0.0, min(1.0, min(x0, x1)))
+    ny0 = max(0.0, min(1.0, min(y0, y1)))
+    nx1 = max(0.0, min(1.0, max(x0, x1)))
+    ny1 = max(0.0, min(1.0, max(y0, y1)))
+    return [round(nx0, 4), round(ny0, 4), round(nx1, 4), round(ny1, 4)]
+
+
+def _extract_vector_table_bboxes(
+    drawings: list[dict[str, Any]],
+    page_w: float,
+    page_h: float,
+) -> list[tuple[float, float, float, float]]:
+    """Return bounding boxes (in PDF points) for intersecting vector table grids."""
+    if not drawings or page_w <= 0 or page_h <= 0:
+        return []
+    min_h_len = max(40.0, page_w * 0.12)
+    min_v_len = max(18.0, page_h * 0.025)
+    h_segs: list[tuple[float, float, float]] = []
+    v_segs: list[tuple[float, float, float]] = []
+    for d in drawings:
+        for item in d.get("items", []):
+            kind = item[0]
+            if kind == "l":
+                p1, p2 = item[1], item[2]
+                dx = abs(float(p2.x) - float(p1.x))
+                dy = abs(float(p2.y) - float(p1.y))
+                if dy <= 2.0 and dx >= min_h_len:
+                    h_segs.append((min(float(p1.x), float(p2.x)), (float(p1.y) + float(p2.y)) * 0.5, max(float(p1.x), float(p2.x))))
+                elif dx <= 2.0 and dy >= min_v_len:
+                    v_segs.append(((float(p1.x) + float(p2.x)) * 0.5, min(float(p1.y), float(p2.y)), max(float(p1.y), float(p2.y))))
+            elif kind == "re":
+                if d.get("fill") is not None and d.get("color") is None:
+                    continue
+                rect = item[1]
+                rw, rh = float(rect.width), float(rect.height)
+                if rw >= min_h_len and rh >= min_v_len:
+                    h_segs.append((float(rect.x0), float(rect.y0), float(rect.x1)))
+                    h_segs.append((float(rect.x0), float(rect.y1), float(rect.x1)))
+                    v_segs.append((float(rect.x0), float(rect.y0), float(rect.y1)))
+                    v_segs.append((float(rect.x1), float(rect.y0), float(rect.y1)))
+                elif rw >= min_h_len and rh <= 4.0:
+                    h_segs.append((float(rect.x0), (float(rect.y0) + float(rect.y1)) * 0.5, float(rect.x1)))
+                elif rh >= min_v_len and rw <= 4.0:
+                    v_segs.append(((float(rect.x0) + float(rect.x1)) * 0.5, float(rect.y0), float(rect.y1)))
+    h_clusters = _cluster_1d([s[1] for s in h_segs], tol=5.0)
+    v_clusters = _cluster_1d([s[0] for s in v_segs], tol=6.0)
+    if not ((len(h_clusters) >= 3 and len(v_clusters) >= 2) or (len(h_clusters) >= 2 and len(v_clusters) >= 3)):
+        return []
+    x0 = min(s[0] for s in h_segs) if h_segs else min(v_clusters)
+    x1 = max(s[2] for s in h_segs) if h_segs else max(v_clusters)
+    y0 = min(s[1] for s in v_segs) if v_segs else min(h_clusters)
+    y1 = max(s[2] for s in v_segs) if v_segs else max(h_clusters)
+    return [(x0, y0, x1, y1)]
+
+
+def _extract_borderless_shaded_table_bboxes(
+    page: pymupdf.Page,
+    drawings: list[dict[str, Any]],
+    gray_thumb: np.ndarray | None,
+    page_w: float,
+    page_h: float,
+) -> list[tuple[float, float, float, float]]:
+    """Detect horizontally divided or light-shaded row bands without vertical grid strokes."""
+    if page_w <= 0 or page_h <= 0:
+        return []
+    shaded_rects: list[tuple[float, float, float, float]] = []
+    horiz_rules_y: list[tuple[float, float, float]] = []
+    for d in drawings:
+        fill = d.get("fill")
+        rect = d.get("rect")
+        if fill is not None and rect is not None and len(fill) == 3:
+            lum = 0.299 * float(fill[0]) + 0.587 * float(fill[1]) + 0.114 * float(fill[2])
+            rw, rh = float(rect.width), float(rect.height)
+            # Light grey/blue row or sidebar fills spanning a meaningful area (exclude full-page white bg)
+            if 0.72 <= lum <= 0.97 and rw >= page_w * 0.15 and 12.0 <= rh <= page_h * 0.75 and rw < page_w * 0.98:
+                shaded_rects.append((float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)))
+        for item in d.get("items", []):
+            if item[0] == "l":
+                p1, p2 = item[1], item[2]
+                dx = abs(float(p2.x) - float(p1.x))
+                dy = abs(float(p2.y) - float(p1.y))
+                if dy <= 2.0 and dx >= page_w * 0.30:
+                    horiz_rules_y.append((min(float(p1.x), float(p2.x)), (float(p1.y) + float(p2.y)) * 0.5, max(float(p1.x), float(p2.x))))
+
+    if len(shaded_rects) >= 2 or (len(horiz_rules_y) >= 2 and len(shaded_rects) >= 1):
+        xs = [r[0] for r in shaded_rects] + [r[2] for r in shaded_rects] + [h[0] for h in horiz_rules_y] + [h[2] for h in horiz_rules_y]
+        ys = [r[1] for r in shaded_rects] + [r[3] for r in shaded_rects] + [h[1] for h in horiz_rules_y]
+        return [(min(xs), min(ys), max(xs), max(ys))]
+
+    if len(horiz_rules_y) >= 3:
+        ys = [h[1] for h in horiz_rules_y]
+        xs0 = [h[0] for h in horiz_rules_y]
+        xs1 = [h[2] for h in horiz_rules_y]
+        return [(min(xs0), min(ys), max(xs1), max(ys))]
+
+    if gray_thumb is not None and gray_thumb.size > 0:
+        # Check for raster light-shaded rows / divider bands in thumbnails
+        gh, gw = gray_thumb.shape[:2]
+        shaded_mask = ((gray_thumb >= 205) & (gray_thumb <= 246)).astype(np.uint8)
+        row_shade = shaded_mask.mean(axis=1)
+        band_rows = np.where(row_shade >= 0.25)[0]
+        if len(band_rows) >= max(12, int(gh * 0.04)):
+            y0 = float(band_rows[0]) * page_h / gh
+            y1 = float(band_rows[-1] + 1) * page_h / gh
+            if y1 - y0 >= page_h * 0.10:
+                return [(page_w * 0.05, y0, page_w * 0.95, y1)]
+    return []
+
+
+def _classify_vector_drawings_profile(
+    drawings: list[dict[str, Any]],
+    page_w: float,
+    page_h: float,
+) -> dict[str, Any]:
+    """Distinguish tiny glyph-sized outlined vector paths from larger vector chart bars/curves."""
+    if not drawings or page_w <= 0 or page_h <= 0:
+        return {"glyph_paths": 0, "chart_shapes": 0, "chart_bboxes": []}
+
+    glyph_paths = 0
+    chart_shapes = 0
+    chart_rects: list[tuple[float, float, float, float]] = []
+    for d in drawings:
+        rect = d.get("rect")
+        if rect is None:
+            continue
+        rw, rh = float(rect.width), float(rect.height)
+        cy = (float(rect.y0) + float(rect.y1)) * 0.5
+        # Ignore small bullet/UI icons (<= 26pt) and top/bottom running-header/footer badges
+        in_margin_band = cy <= page_h * 0.08 or cy >= page_h * 0.92
+        has_curve = any(it[0] in {"c", "qu"} for it in d.get("items", []))
+        fill = d.get("fill")
+        is_dark_or_colored_fill = (
+            fill is not None
+            and len(fill) == 3
+            and (0.299 * float(fill[0]) + 0.587 * float(fill[1]) + 0.114 * float(fill[2])) < 0.72
+        )
+        # Small paths (< 22pt tall, < 40pt wide) represent vector-outlined text glyphs or tiny icons
+        if rh <= 22.0 and rw <= 40.0 and not is_dark_or_colored_fill:
+            glyph_paths += 1
+        elif in_margin_band or (rw <= 26.0 and rh <= 26.0):
+            continue
+        elif (is_dark_or_colored_fill and rw >= 12.0 and rh >= 14.0 and rw < page_w * 0.92 and rh < page_h * 0.92) or (
+            has_curve and (rw >= 32.0 or rh >= 32.0)
+        ):
+            chart_shapes += 1
+            chart_rects.append((float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)))
+
+    chart_bboxes: list[tuple[float, float, float, float]] = []
+    if chart_shapes >= 4 and chart_rects:
+        chart_bboxes.append(
+            (
+                min(r[0] for r in chart_rects),
+                min(r[1] for r in chart_rects),
+                max(r[2] for r in chart_rects),
+                max(r[3] for r in chart_rects),
+            )
+        )
+    return {
+        "glyph_paths": glyph_paths,
+        "chart_shapes": chart_shapes,
+        "chart_bboxes": chart_bboxes,
+    }
+
+
+def _extract_canonical_objects(
+    page: pymupdf.Page,
+    *,
+    page_num: int,
+    page_type: PageType,
+    drawings: list[dict[str, Any]],
+    native_text_chars: int,
+    embedded_image_area_ratio: float,
+    has_table_signals: bool,
+    gray_thumb: np.ndarray | None,
+) -> list[CanonicalRegion]:
+    """Deterministically pre-identify canonical layout objects and map them to capable parsers."""
+    page_rect = page.rect
+    page_w = float(page_rect.width) or 1.0
+    page_h = float(page_rect.height) or 1.0
+    regions: list[CanonicalRegion] = []
+    idx = 0
+
+    def _add(
+        rtype: CanonicalRegionType,
+        box_pts: tuple[float, float, float, float],
+        parser: str,
+        fallback: list[str],
+        signals: dict[str, Any],
+    ) -> None:
+        nonlocal idx
+        idx += 1
+        regions.append(
+            CanonicalRegion(
+                region_id=f"p{page_num}_r{idx}",
+                region_type=rtype,
+                bbox_norm=_clamp_norm_box(
+                    box_pts[0] / page_w,
+                    box_pts[1] / page_h,
+                    box_pts[2] / page_w,
+                    box_pts[3] / page_h,
+                ),
+                recommended_parser=parser,  # type: ignore[arg-type]
+                fallback_chain=fallback,
+                signals=signals,
+            )
+        )
+
+    # 1. Ruled tables (vector or raster grids)
+    v_tables = _extract_vector_table_bboxes(drawings, page_w, page_h)
+    for tb in v_tables:
+        _add(
+            "ruled_table",
+            tb,
+            "pymupdf" if page_type == "digital" else "docling_table",
+            ["azure_layout", "docling_table", "vision_llm"],
+            {"source": "vector_grid"},
+        )
+
+    # 2. Borderless / shaded tables
+    b_tables = _extract_borderless_shaded_table_bboxes(page, drawings, gray_thumb, page_w, page_h)
+    for bt in b_tables:
+        _add(
+            "borderless_shaded_table",
+            bt,
+            "docling_table" if page_type != "digital" else "pymupdf",
+            ["azure_layout", "docling_table", "strip_ocr", "vision_llm"],
+            {"source": "shaded_or_horizontally_ruled"},
+        )
+
+    # 3. Vector chart shapes vs vector-outlined text glyphs
+    vec_info = _classify_vector_drawings_profile(drawings, page_w, page_h)
+    for cb in vec_info["chart_bboxes"]:
+        _add(
+            "chart_or_figure",
+            cb,
+            "vision_llm",
+            ["azure_layout", "vision_llm"],
+            {"chart_shapes": vec_info["chart_shapes"]},
+        )
+
+    # 4. Embedded raster images (figures / charts / scanned inserts)
+    for img_info in page.get_image_info(xrefs=True):
+        bbox = img_info.get("bbox")
+        if not bbox or len(bbox) != 4:
+            continue
+        r = pymupdf.Rect(bbox) & page_rect
+        if r.is_empty:
+            continue
+        area_frac = float(r.get_area()) / (page_w * page_h)
+        if area_frac < 0.015:
+            continue
+        is_likely_chart = False
+        if gray_thumb is not None and gray_thumb.size > 0:
+            gh, gw = gray_thumb.shape[:2]
+            gx0 = max(0, min(gw, int(r.x0 / page_w * gw)))
+            gy0 = max(0, min(gh, int(r.y0 / page_h * gh)))
+            gx1 = max(gx0 + 1, min(gw, int(r.x1 / page_w * gw)))
+            gy1 = max(gy0 + 1, min(gh, int(r.y1 / page_h * gh)))
+            roi = (gray_thumb[gy0:gy1, gx0:gx1] < 200).astype(np.uint8)
+            solid = cv2.morphologyEx(roi, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+            if float(solid.mean()) > 0.04:
+                is_likely_chart = True
+        if is_likely_chart and page_type != "hybrid":
+            _add(
+                "chart_or_figure",
+                (float(r.x0), float(r.y0), float(r.x1), float(r.y1)),
+                "vision_llm",
+                ["docling_table", "vision_llm"],
+                {"area_ratio": round(area_frac, 4)},
+            )
+        else:
+            _add(
+                "embedded_raster_text",
+                (float(r.x0), float(r.y0), float(r.x1), float(r.y1)),
+                "docling_table" if has_table_signals else "docling_fast",
+                ["azure_layout", "strip_ocr", "vision_llm"],
+                {"area_ratio": round(area_frac, 4)},
+            )
+
+    # 5. Native text prose and margin headers/footers/footnotes
+    if native_text_chars > 0:
+        prose_rects: list[tuple[float, float, float, float]] = []
+        margin_rects: list[tuple[float, float, float, float]] = []
+        for block in page.get_text("blocks"):
+            if len(block) < 7 or block[6] != 0:
+                continue
+            txt = str(block[4] or "").strip()
+            if not txt:
+                continue
+            bx0, by0, bx1, by1 = float(block[0]), float(block[1]), float(block[2]), float(block[3])
+            if by1 <= page_h * 0.07 or by0 >= page_h * 0.90:
+                margin_rects.append((bx0, by0, bx1, by1))
+            else:
+                prose_rects.append((bx0, by0, bx1, by1))
+        if prose_rects:
+            _add(
+                "native_prose",
+                (
+                    min(r[0] for r in prose_rects),
+                    min(r[1] for r in prose_rects),
+                    max(r[2] for r in prose_rects),
+                    max(r[3] for r in prose_rects),
+                ),
+                "pymupdf",
+                ["docling_fast", "vision_llm"],
+                {"native_chars": native_text_chars},
+            )
+        for mr in margin_rects[:2]:
+            _add(
+                "header_footer_footnote",
+                mr,
+                "pymupdf",
+                ["strip_ocr"],
+                {"native": True},
+            )
+    elif page_type == "vector_outlined" or vec_info["glyph_paths"] >= 30:
+        _add(
+            "vector_outlined_text",
+            (page_w * 0.04, page_h * 0.04, page_w * 0.96, page_h * 0.96),
+            "docling_table" if has_table_signals or b_tables else "docling_fast",
+            ["azure_layout", "docling_table", "strip_ocr", "vision_llm"],
+            {"glyph_paths": vec_info["glyph_paths"], "borderless_table": bool(b_tables)},
+        )
+    elif not regions and (embedded_image_area_ratio > 0.01 or gray_thumb is not None):
+        _add(
+            "embedded_raster_text",
+            (page_w * 0.03, page_h * 0.03, page_w * 0.97, page_h * 0.97),
+            "docling_table" if has_table_signals else "docling_fast",
+            ["azure_layout", "docling_table", "strip_ocr", "vision_llm"],
+            {"full_page_scan": True},
+        )
+
+    regions.sort(key=lambda r: (r.bbox_norm[1], r.bbox_norm[0]))
+    return regions
+
+
 def _detect_has_table_signals(
     page: pymupdf.Page,
     *,
@@ -461,6 +827,16 @@ class PageProfiler:
                 embedded_image_area_ratio=embedded_image_area_ratio,
                 mixed_native_image=mixed_native_image,
             )
+            canonical_objects = _extract_canonical_objects(
+                page,
+                page_num=idx + 1,
+                page_type=page_type,
+                drawings=drawings,
+                native_text_chars=native_text_chars,
+                embedded_image_area_ratio=embedded_image_area_ratio,
+                has_table_signals=has_table_signals,
+                gray_thumb=gray_thumb,
+            )
 
             profiles.append(
                 PageProfile(
@@ -473,6 +849,7 @@ class PageProfiler:
                     orientation_angle=orientation_angle,
                     mixed_native_image=mixed_native_image,
                     has_table_signals=has_table_signals,
+                    canonical_objects=canonical_objects,
                     status="pending",
                 )
             )
@@ -524,9 +901,10 @@ def precommit_page_manifest(
                 native_text_chars, vector_drawing_count,
                 embedded_image_area_ratio, text_column_count,
                 orientation_angle, mixed_native_image, has_table_signals,
+                canonical_objects_json,
                 selected_tool, escalated_to_vlm, status
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NULL, FALSE, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, NULL, FALSE, %s)
             ON CONFLICT (source_id, physical_page_num) DO UPDATE SET
                 page_type = EXCLUDED.page_type,
                 native_text_chars = EXCLUDED.native_text_chars,
@@ -536,6 +914,7 @@ def precommit_page_manifest(
                 orientation_angle = EXCLUDED.orientation_angle,
                 mixed_native_image = EXCLUDED.mixed_native_image,
                 has_table_signals = EXCLUDED.has_table_signals,
+                canonical_objects_json = EXCLUDED.canonical_objects_json,
                 status = EXCLUDED.status
             """,
             (
@@ -549,6 +928,7 @@ def precommit_page_manifest(
                 profile.orientation_angle,
                 profile.mixed_native_image,
                 profile.has_table_signals,
+                json.dumps([r.model_dump() for r in profile.canonical_objects]),
                 profile.status,
             ),
         )

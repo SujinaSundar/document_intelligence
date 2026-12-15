@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS page_manifest (
     orientation_angle INT NOT NULL DEFAULT 0 CHECK (orientation_angle IN (0, 90, 180, 270)),
     mixed_native_image BOOLEAN NOT NULL DEFAULT FALSE,
     has_table_signals BOOLEAN NOT NULL DEFAULT FALSE,
+    canonical_objects_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     selected_tool TEXT,
     escalated_to_vlm BOOLEAN NOT NULL DEFAULT FALSE,
     ink_coverage_ratio DOUBLE PRECISION,
@@ -122,6 +123,8 @@ CREATE TABLE IF NOT EXISTS page_manifest (
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'partially_completed', 'escalated', 'failed', 'needs_review')),
     PRIMARY KEY (source_id, physical_page_num)
 );
+
+ALTER TABLE page_manifest ADD COLUMN IF NOT EXISTS canonical_objects_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 
 ALTER TABLE page_manifest ADD COLUMN IF NOT EXISTS has_table_signals BOOLEAN NOT NULL DEFAULT FALSE;
 
@@ -224,3 +227,258 @@ CREATE TABLE IF NOT EXISTS ai_call_logs (
 
 CREATE INDEX IF NOT EXISTS idx_ai_call_logs_source_id ON ai_call_logs (source_id);
 CREATE INDEX IF NOT EXISTS idx_ai_call_logs_stage ON ai_call_logs (stage);
+
+-- 11. Migration tracking, durable processing jobs & per-page checkpoints
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version TEXT PRIMARY KEY,
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS processing_jobs (
+    job_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    idempotency_key TEXT UNIQUE,
+    payload_sha256 TEXT NOT NULL,
+    workflow_type TEXT NOT NULL DEFAULT 'ingest_eml',
+    status TEXT NOT NULL DEFAULT 'QUEUED' CHECK (
+        status IN (
+            'QUEUED',
+            'PROFILING',
+            'EXTRACTING',
+            'INDEXING',
+            'RESOLVING',
+            'RETRY_WAIT',
+            'CANCEL_REQUESTED',
+            'CANCELLED',
+            'COMPLETED',
+            'FAILED'
+        )
+    ),
+    current_stage TEXT NOT NULL DEFAULT 'queued',
+    thread_id UUID NULL REFERENCES threads(thread_id) ON DELETE SET NULL,
+    source_id UUID NULL REFERENCES sources(source_id) ON DELETE SET NULL,
+    spool_dir TEXT NOT NULL,
+    total_pages INT NOT NULL DEFAULT 0 CHECK (total_pages >= 0),
+    processed_pages INT NOT NULL DEFAULT 0 CHECK (processed_pages >= 0),
+    retry_count INT NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+    max_retries INT NOT NULL DEFAULT 3 CHECK (max_retries >= 0),
+    next_run_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    worker_id TEXT,
+    lease_expires_at TIMESTAMPTZ,
+    heartbeat_at TIMESTAMPTZ,
+    cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
+    error_code TEXT,
+    error_summary TEXT,
+    result_json JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    started_at TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_processing_jobs_claimable
+    ON processing_jobs (status, next_run_at, created_at)
+    WHERE status IN ('QUEUED', 'RETRY_WAIT');
+
+CREATE INDEX IF NOT EXISTS idx_processing_jobs_lease
+    ON processing_jobs (lease_expires_at)
+    WHERE status IN ('PROFILING', 'EXTRACTING', 'INDEXING', 'RESOLVING', 'CANCEL_REQUESTED');
+
+CREATE INDEX IF NOT EXISTS idx_processing_jobs_created_at
+    ON processing_jobs (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS job_page_checkpoints (
+    job_id UUID NOT NULL REFERENCES processing_jobs(job_id) ON DELETE CASCADE,
+    source_id UUID NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE,
+    physical_page_num INT NOT NULL CHECK (physical_page_num >= 1),
+    stage TEXT NOT NULL DEFAULT 'extracted',
+    status TEXT NOT NULL CHECK (status IN ('completed', 'escalated', 'partially_completed', 'needs_review', 'failed')),
+    selected_tool TEXT,
+    error_message TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (job_id, source_id, physical_page_num)
+);
+
+CREATE INDEX IF NOT EXISTS idx_job_page_checkpoints_source
+    ON job_page_checkpoints (source_id, physical_page_num);
+
+-- 12. Epic 2: Immutable extraction run versioning, validation findings, and table bboxes
+CREATE TABLE IF NOT EXISTS extraction_runs (
+    run_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source_id UUID NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE,
+    physical_page_num INT NOT NULL CHECK (physical_page_num >= 1),
+    version_num INT NOT NULL CHECK (version_num >= 1),
+    job_id UUID NULL REFERENCES processing_jobs(job_id) ON DELETE SET NULL,
+    selected_tool TEXT NOT NULL,
+    extractor_version TEXT,
+    escalated_to_vlm BOOLEAN NOT NULL DEFAULT FALSE,
+    status TEXT NOT NULL CHECK (
+        status IN ('completed', 'partially_completed', 'escalated', 'failed', 'needs_review')
+    ),
+    ink_coverage_ratio DOUBLE PRECISION,
+    extracted_bbox_coverage DOUBLE PRECISION,
+    confidence DOUBLE PRECISION,
+    completeness_passed BOOLEAN NOT NULL DEFAULT TRUE,
+    issues_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    is_current BOOLEAN NOT NULL DEFAULT FALSE,
+    superseded_by_run_id UUID NULL REFERENCES extraction_runs(run_id) ON DELETE SET NULL,
+    notes TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (source_id, physical_page_num, version_num)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_extraction_runs_current_uniq
+    ON extraction_runs (source_id, physical_page_num)
+    WHERE is_current = TRUE;
+
+CREATE INDEX IF NOT EXISTS idx_extraction_runs_source_page
+    ON extraction_runs (source_id, physical_page_num, version_num DESC);
+
+CREATE TABLE IF NOT EXISTS validation_findings (
+    finding_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    run_id UUID NULL REFERENCES extraction_runs(run_id) ON DELETE CASCADE,
+    source_id UUID NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE,
+    physical_page_num INT NOT NULL CHECK (physical_page_num >= 1),
+    finding_code TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'warning' CHECK (severity IN ('info', 'warning', 'error')),
+    message TEXT,
+    details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    resolved BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_validation_findings_run
+    ON validation_findings (run_id);
+
+CREATE INDEX IF NOT EXISTS idx_validation_findings_source_page
+    ON validation_findings (source_id, physical_page_num);
+
+ALTER TABLE page_manifest
+    ADD COLUMN IF NOT EXISTS current_run_id UUID NULL REFERENCES extraction_runs(run_id) ON DELETE SET NULL;
+
+ALTER TABLE extracted_units
+    ADD COLUMN IF NOT EXISTS extraction_run_id UUID NULL REFERENCES extraction_runs(run_id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS idx_extracted_units_run_id ON extracted_units (extraction_run_id);
+
+ALTER TABLE structured_tables
+    ADD COLUMN IF NOT EXISTS extraction_run_id UUID NULL REFERENCES extraction_runs(run_id) ON DELETE CASCADE;
+ALTER TABLE structured_tables ADD COLUMN IF NOT EXISTS bbox_json JSONB;
+ALTER TABLE structured_tables ADD COLUMN IF NOT EXISTS confidence DOUBLE PRECISION;
+ALTER TABLE structured_tables ADD COLUMN IF NOT EXISTS extractor TEXT;
+CREATE INDEX IF NOT EXISTS idx_structured_tables_run_id ON structured_tables (extraction_run_id);
+
+ALTER TABLE chunks
+    ADD COLUMN IF NOT EXISTS extraction_run_id UUID NULL REFERENCES extraction_runs(run_id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_chunks_run_id ON chunks (extraction_run_id);
+
+-- 13. Epic 3: Cross-page logical tables & ordered table segments
+CREATE TABLE IF NOT EXISTS logical_tables (
+    logical_table_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source_id UUID NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE,
+    canonical_title TEXT,
+    heading_path TEXT,
+    detected_unit TEXT,
+    col_count INT NOT NULL DEFAULT 0,
+    flattened_headers JSONB NOT NULL DEFAULT '[]'::jsonb,
+    start_page_num INT NOT NULL CHECK (start_page_num >= 1),
+    end_page_num INT NOT NULL CHECK (end_page_num >= 1),
+    segment_count INT NOT NULL DEFAULT 1 CHECK (segment_count >= 1),
+    total_rows INT NOT NULL DEFAULT 0,
+    stitch_confidence DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+    stitch_status TEXT NOT NULL DEFAULT 'auto_linked' CHECK (
+        stitch_status IN ('auto_linked', 'needs_review', 'verified', 'rejected')
+    ),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_logical_tables_source_pages
+    ON logical_tables (source_id, start_page_num, end_page_num);
+
+CREATE INDEX IF NOT EXISTS idx_logical_tables_status
+    ON logical_tables (source_id, stitch_status);
+
+CREATE TABLE IF NOT EXISTS table_segments (
+    segment_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    logical_table_id UUID NOT NULL REFERENCES logical_tables(logical_table_id) ON DELETE CASCADE,
+    table_id UUID NOT NULL UNIQUE REFERENCES structured_tables(table_id) ON DELETE CASCADE,
+    source_id UUID NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE,
+    physical_page_num INT NOT NULL CHECK (physical_page_num >= 1),
+    segment_order INT NOT NULL CHECK (segment_order >= 1),
+    match_confidence DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+    match_reasons_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    inherited_heading_path TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (logical_table_id, segment_order)
+);
+
+CREATE INDEX IF NOT EXISTS idx_table_segments_logical_order
+    ON table_segments (logical_table_id, segment_order);
+
+CREATE INDEX IF NOT EXISTS idx_table_segments_source_page
+    ON table_segments (source_id, physical_page_num);
+
+ALTER TABLE structured_tables
+    ADD COLUMN IF NOT EXISTS logical_table_id UUID NULL REFERENCES logical_tables(logical_table_id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_structured_tables_logical_id ON structured_tables (logical_table_id);
+
+ALTER TABLE chunks
+    ADD COLUMN IF NOT EXISTS logical_table_id UUID NULL REFERENCES logical_tables(logical_table_id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_chunks_logical_table_id ON chunks (logical_table_id);
+
+-- 14. Epic 6: Tenant-ready scoping and security audit logs
+CREATE TABLE IF NOT EXISTS tenants (
+    tenant_id UUID PRIMARY KEY,
+    slug TEXT UNIQUE NOT NULL,
+    display_name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO tenants (tenant_id, slug, display_name, status)
+VALUES ('00000000-0000-0000-0000-000000000001', 'default', 'Default Tenant', 'active')
+ON CONFLICT (tenant_id) DO NOTHING;
+
+ALTER TABLE threads
+    ADD COLUMN IF NOT EXISTS tenant_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001'
+    REFERENCES tenants(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_threads_tenant_created ON threads (tenant_id, created_at DESC);
+
+ALTER TABLE sources
+    ADD COLUMN IF NOT EXISTS tenant_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001'
+    REFERENCES tenants(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_sources_tenant_created ON sources (tenant_id, created_at DESC);
+
+ALTER TABLE processing_jobs
+    ADD COLUMN IF NOT EXISTS tenant_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001'
+    REFERENCES tenants(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_processing_jobs_tenant_created ON processing_jobs (tenant_id, created_at DESC);
+
+ALTER TABLE logical_tables
+    ADD COLUMN IF NOT EXISTS tenant_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001'
+    REFERENCES tenants(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_logical_tables_tenant ON logical_tables (tenant_id, source_id);
+
+ALTER TABLE answers
+    ADD COLUMN IF NOT EXISTS tenant_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001'
+    REFERENCES tenants(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_answers_tenant ON answers (tenant_id, thread_id);
+
+ALTER TABLE ai_call_logs
+    ADD COLUMN IF NOT EXISTS tenant_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001'
+    REFERENCES tenants(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_ai_call_logs_tenant ON ai_call_logs (tenant_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    audit_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001' REFERENCES tenants(tenant_id),
+    request_id TEXT,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    resource_type TEXT NOT NULL,
+    resource_id TEXT,
+    status_code INT NOT NULL DEFAULT 200,
+    details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_created ON audit_logs (tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_request_id ON audit_logs (request_id);

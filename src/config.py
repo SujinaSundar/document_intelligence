@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     postgres_user: str = "postgres"
     postgres_password: str = "postgres"
     database_url: str | None = None
+    db_pool_min_size: int = Field(default=1, ge=1, le=32)
+    db_pool_max_size: int = Field(default=10, ge=1, le=64)
 
     # ClamAV
     clamd_host: str = "localhost"
@@ -47,6 +49,14 @@ class Settings(BaseSettings):
     raw_attachments_dir: Path = Path("data/raw_attachments")
     quarantine_dir: Path = Path("data/quarantine")
     extraction_cache_dir: Path = Path("data/cache/extraction")
+    job_spool_dir: Path = Path("data/job_spool")
+
+    # Durable async job worker
+    job_lease_seconds: int = Field(default=120, ge=10, le=3600)
+    job_heartbeat_interval_seconds: float = Field(default=15.0, ge=1.0, le=600.0)
+    job_max_retries: int = Field(default=3, ge=0, le=20)
+    job_retry_base_delay_seconds: float = Field(default=5.0, ge=0.1, le=300.0)
+    enable_embedded_worker: bool = True
 
     # API Server
     api_host: str = "0.0.0.0"
@@ -76,12 +86,30 @@ class Settings(BaseSettings):
     render_dpi: int = Field(default=300, ge=72, le=600)
     max_chunk_tokens: int = Field(default=420, ge=1, le=512)
     confidence_escalation_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
+    unit_outlier_confidence_threshold: float = Field(default=0.72, ge=0.0, le=1.0)
     sparse_text_min_chars: int = Field(default=10, ge=0)
     sparse_text_min_ink_ratio: float = Field(default=0.015, ge=0.0, le=1.0)
     incomplete_bbox_coverage_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
     table_empty_cell_max_ratio: float = Field(default=0.45, ge=0.0, le=1.0)
     vision_max_retries: int = Field(default=1, ge=0, le=1)
     use_docling_pipeline: bool = False
+
+    # Epic 4: Bounded concurrency, VLM rate limiting & batching
+    extraction_ocr_workers: int = Field(default=1, ge=1, le=8)
+    vlm_rpm_limit: int = Field(default=15, ge=0, le=600)
+    vlm_max_concurrency: int = Field(default=2, ge=1, le=8)
+    enable_region_cropped_vlm: bool = True
+    embed_batch_size: int = Field(default=64, ge=1, le=512)
+    embed_onnx_threads: int = Field(default=0, ge=0, le=32)
+
+    # Epic 6: Security, tenant-ready auth & hardening
+    api_auth_enabled: bool = False
+    api_key: str = ""
+    default_tenant_id: str = "00000000-0000-0000-0000-000000000001"
+    max_upload_bytes: int = Field(default=104_857_600, ge=1024)
+    max_pdf_pages: int = Field(default=1000, ge=1, le=5000)
+    enable_prompt_injection_delimiters: bool = True
+    log_format_json: bool = False
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -100,6 +128,7 @@ class Settings(BaseSettings):
         self.raw_attachments_dir.mkdir(parents=True, exist_ok=True)
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
         self.extraction_cache_dir.mkdir(parents=True, exist_ok=True)
+        self.job_spool_dir.mkdir(parents=True, exist_ok=True)
 
 
 @lru_cache(maxsize=1)

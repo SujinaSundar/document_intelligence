@@ -8,7 +8,7 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from uuid import UUID, uuid4
 
 import psycopg
@@ -28,6 +28,7 @@ from src.extraction.router import (
     RoutedPageResult,
     auto_deskew_png,
 )
+from src.extraction.table_stitcher import StitchReport, stitch_source_tables
 from src.indexing.chunker import BGEChunker, ChunkRecord
 from src.indexing.embedder import BGEEmbedder
 from src.intake.email_parser import (
@@ -41,8 +42,10 @@ from src.intake.malware_scanner import (
     ClamAVScanner,
     MalwareDetectedError,
     MalwareScanError,
+    ScanReceipt,
     persist_clean_attachment,
 )
+from src.security import DEFAULT_TENANT_ID, validate_pdf_payload
 from src.telemetry import TelemetryLogger
 
 
@@ -453,23 +456,33 @@ def index_source(
     thread_id = UUID(str(src["thread_id"])) if src["thread_id"] else None
     att_name = str(src["attachment_filename"] or "")
 
+    stitch_source_tables(conn, source_id)
+
     units = conn.execute(
         """
-        SELECT unit_id, physical_page_num, unit_type, heading_path, content_text, bbox_json
-        FROM extracted_units
-        WHERE source_id = %s
-        ORDER BY physical_page_num, unit_id
+        SELECT eu.unit_id, eu.physical_page_num, eu.unit_type, eu.heading_path,
+               eu.content_text, eu.bbox_json, eu.extraction_run_id
+        FROM extracted_units eu
+        LEFT JOIN extraction_runs er ON er.run_id = eu.extraction_run_id
+        WHERE eu.source_id = %s
+          AND (eu.extraction_run_id IS NULL OR er.is_current = TRUE)
+        ORDER BY eu.physical_page_num, eu.unit_id
         """,
         (str(source_id),),
     ).fetchall()
 
     tables = conn.execute(
         """
-        SELECT table_id, physical_page_num, table_title, flattened_headers,
-               rows_json, markdown_text, detected_unit
-        FROM structured_tables
-        WHERE source_id = %s
-        ORDER BY physical_page_num, table_id
+        SELECT st.table_id, st.physical_page_num, st.table_title, st.flattened_headers,
+               st.rows_json, st.markdown_text, st.detected_unit, st.bbox_json,
+               st.extraction_run_id, st.logical_table_id,
+               ts.segment_order, ts.inherited_heading_path
+        FROM structured_tables st
+        LEFT JOIN extraction_runs er ON er.run_id = st.extraction_run_id
+        LEFT JOIN table_segments ts ON ts.table_id = st.table_id
+        WHERE st.source_id = %s
+          AND (st.extraction_run_id IS NULL OR er.is_current = TRUE)
+        ORDER BY st.physical_page_num, st.table_id
         """,
         (str(source_id),),
     ).fetchall()
@@ -739,6 +752,11 @@ def ingest_eml_payloads(
     settings: Settings | None = None,
     telemetry: TelemetryLogger | None = None,
     resolve_thread: bool = True,
+    job_id: UUID | None = None,
+    commit_per_page: bool = False,
+    on_stage: Callable[[str, UUID | None, UUID | None, int, int], None] | None = None,
+    on_page_checkpoint: Callable[[UUID, int, str, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> IngestThreadSummary:
     """Ingest one or more .eml files into a thread: R01->R02->R03->extract->R04/R05->thread_resolver."""
     if not eml_files:
@@ -760,6 +778,8 @@ def ingest_eml_payloads(
     subject = ""
     ingested_sources: list[IngestedSourceSummary] = []
     quarantined_count = 0
+    total_pages_seen = 0
+    processed_pages_done = 0
 
     for filename, raw_bytes in eml_files:
         parsed = parse_eml_bytes(raw_bytes, email_filename=filename)
@@ -769,8 +789,15 @@ def ingest_eml_payloads(
             thread_key = parsed.thread_key
             subject = parsed.subject
         msg_map = upsert_thread_messages(conn, tid, parsed.messages)
+        if commit_per_page:
+            conn.commit()
 
         for att in parsed.attachments:
+            if cancel_check is not None and cancel_check():
+                from src.extraction.router import JobCancelledError
+
+                raise JobCancelledError("Job cancelled before attachment processing")
+
             existing = conn.execute(
                 """
                 SELECT source_id, status, physical_page_count, raw_bytes_path
@@ -780,10 +807,14 @@ def ingest_eml_payloads(
                 """,
                 (str(tid), att.sha256, att.filename),
             ).fetchone()
+
+            sid: UUID
+            receipt: ScanReceipt | None = None
+            resume_incomplete_source = False
             if existing is not None:
                 sid = UUID(str(existing["source_id"]))
                 receipt_row = conn.execute(
-                    "SELECT verdict, signature, quarantine_path FROM scan_receipts WHERE source_id = %s ORDER BY scanned_at DESC LIMIT 1",
+                    "SELECT receipt_id, engine_version, verdict, signature, quarantine_path, scanned_at FROM scan_receipts WHERE source_id = %s ORDER BY scanned_at DESC LIMIT 1",
                     (str(sid),),
                 ).fetchone()
                 verdict_str = str(receipt_row["verdict"]) if receipt_row else "CLEAN"
@@ -793,65 +824,176 @@ def ingest_eml_payloads(
                     restored = cfg.raw_attachments_dir / f"{att.sha256}_{Path(att.filename).name}"
                     restored.write_bytes(att.raw_bytes)
                     update_source_record(conn, sid, raw_bytes_path=str(restored))
-                ingested_sources.append(
-                    IngestedSourceSummary(
-                        source_id=sid,
-                        attachment_filename=att.filename,
-                        sha256=att.sha256,
-                        scan_verdict=verdict_str,
-                        signature=receipt_row["signature"] if receipt_row else None,
-                        quarantine_path=receipt_row["quarantine_path"] if receipt_row else None,
-                        physical_page_count=int(existing["physical_page_count"] or 0),
-                        status=str(existing["status"]),
-                    )
-                )
-                continue
+                    old_path = str(restored)
 
-            sid = create_source_record(
-                conn,
-                thread=parsed,
-                attachment=att,
-                thread_id=tid,
-                attached_by_message_id=msg_map.get(att.origin_rfc_message_id or ""),
-                status="scanning",
-            )
-            try:
-                receipt = scanner.scan_bytes(
-                    att.raw_bytes,
-                    filename=att.filename,
-                    source_id=sid,
-                    conn=conn,
-                    raise_on_infected=True,
-                )
-            except MalwareDetectedError as exc:
-                quarantined_count += 1
-                update_source_record(conn, sid, status="quarantined")
-                ingested_sources.append(
-                    IngestedSourceSummary(
-                        source_id=sid,
-                        attachment_filename=att.filename,
-                        sha256=att.sha256,
-                        scan_verdict=exc.receipt.verdict,
-                        signature=exc.receipt.signature,
-                        quarantine_path=exc.receipt.quarantine_path,
-                        physical_page_count=0,
-                        status="quarantined",
+                if str(existing["status"]) in {"indexed", "quarantined"}:
+                    p_cnt = int(existing["physical_page_count"] or 0)
+                    total_pages_seen += p_cnt
+                    processed_pages_done += p_cnt
+                    ingested_sources.append(
+                        IngestedSourceSummary(
+                            source_id=sid,
+                            attachment_filename=att.filename,
+                            sha256=att.sha256,
+                            scan_verdict=verdict_str,
+                            signature=receipt_row["signature"] if receipt_row else None,
+                            quarantine_path=receipt_row["quarantine_path"] if receipt_row else None,
+                            physical_page_count=p_cnt,
+                            status=str(existing["status"]),
+                        )
                     )
+                    continue
+
+                resume_incomplete_source = True
+                if receipt_row is not None and verdict_str == "CLEAN":
+                    receipt = ScanReceipt(
+                        receipt_id=UUID(str(receipt_row["receipt_id"])),
+                        source_id=sid,
+                        engine_version=str(receipt_row["engine_version"]),
+                        verdict="CLEAN",
+                        signature=receipt_row["signature"],
+                        quarantine_path=receipt_row["quarantine_path"],
+                        scanned_at=receipt_row["scanned_at"],
+                    )
+            else:
+                sid = create_source_record(
+                    conn,
+                    thread=parsed,
+                    attachment=att,
+                    thread_id=tid,
+                    attached_by_message_id=msg_map.get(att.origin_rfc_message_id or ""),
+                    status="scanning",
                 )
-                continue
+
+            if receipt is None:
+                try:
+                    receipt = scanner.scan_bytes(
+                        att.raw_bytes,
+                        filename=att.filename,
+                        source_id=sid,
+                        conn=conn,
+                        raise_on_infected=True,
+                    )
+                except MalwareDetectedError as exc:
+                    quarantined_count += 1
+                    update_source_record(conn, sid, status="quarantined")
+                    if commit_per_page:
+                        conn.commit()
+                    ingested_sources.append(
+                        IngestedSourceSummary(
+                            source_id=sid,
+                            attachment_filename=att.filename,
+                            sha256=att.sha256,
+                            scan_verdict=exc.receipt.verdict,
+                            signature=exc.receipt.signature,
+                            quarantine_path=exc.receipt.quarantine_path,
+                            physical_page_count=0,
+                            status="quarantined",
+                        )
+                    )
+                    continue
+
+            validate_pdf_payload(
+                att.raw_bytes,
+                filename=att.filename,
+                max_bytes=cfg.max_upload_bytes,
+                max_pages=cfg.max_pdf_pages,
+            )
 
             disk_path = persist_clean_attachment(
                 att.raw_bytes, att.filename, att.sha256, receipt, settings=cfg
             )
-            update_source_record(conn, sid, raw_bytes_path=str(disk_path), status="clean")
-            profile = profiler.profile_pdf_file(disk_path, scan_receipt=receipt, source_id=sid, conn=conn)
+            if not resume_incomplete_source:
+                update_source_record(conn, sid, raw_bytes_path=str(disk_path), status="clean")
+
+            if on_stage is not None:
+                on_stage("PROFILING", tid, sid, processed_pages_done, total_pages_seen)
+
+            existing_manifest_rows = conn.execute(
+                """
+                SELECT physical_page_num, page_type, native_text_chars, vector_drawing_count,
+                       embedded_image_area_ratio, text_column_count, orientation_angle,
+                       mixed_native_image, has_table_signals, canonical_objects_json, status
+                FROM page_manifest
+                WHERE source_id = %s
+                ORDER BY physical_page_num
+                """,
+                (str(sid),),
+            ).fetchall()
+            if existing_manifest_rows:
+                from src.extraction.page_profiler import PageProfile
+
+                page_profiles = []
+                for mr in existing_manifest_rows:
+                    d = dict(mr)
+                    raw_canon = d.pop("canonical_objects_json", None) or []
+                    if isinstance(raw_canon, str):
+                        raw_canon = json.loads(raw_canon)
+                    d["canonical_objects"] = raw_canon
+                    page_profiles.append(PageProfile.model_validate(d))
+                page_count = len(page_profiles)
+            else:
+                profile = profiler.profile_pdf_file(disk_path, scan_receipt=receipt, source_id=sid, conn=conn)
+                page_profiles = profile.pages
+                page_count = profile.physical_page_count
+
+            total_pages_seen += page_count
+
+            skip_pages: set[int] = set()
+            if job_id is not None:
+                cp_rows = conn.execute(
+                    """
+                    SELECT physical_page_num FROM job_page_checkpoints
+                    WHERE job_id = %s AND source_id = %s AND status != 'failed'
+                    """,
+                    (str(job_id), str(sid)),
+                ).fetchall()
+                skip_pages.update(int(r["physical_page_num"]) for r in cp_rows)
+            if resume_incomplete_source:
+                done_pm_rows = conn.execute(
+                    """
+                    SELECT physical_page_num FROM page_manifest
+                    WHERE source_id = %s AND status IN ('completed', 'escalated', 'partially_completed')
+                    """,
+                    (str(sid),),
+                ).fetchall()
+                skip_pages.update(int(r["physical_page_num"]) for r in done_pm_rows)
+
+            processed_pages_done += len(skip_pages)
+            if commit_per_page:
+                conn.commit()
+            if on_stage is not None:
+                on_stage("EXTRACTING", tid, sid, processed_pages_done, total_pages_seen)
+
+            def _after_page(routed_page: RoutedPageResult) -> None:
+                nonlocal processed_pages_done
+                processed_pages_done += 1
+                if on_page_checkpoint is not None:
+                    on_page_checkpoint(
+                        sid,
+                        routed_page.physical_page_num,
+                        routed_page.status,
+                        routed_page.selected_tool,
+                    )
+                if on_stage is not None:
+                    on_stage("EXTRACTING", tid, sid, processed_pages_done, total_pages_seen)
+                if commit_per_page:
+                    conn.commit()
+
             router.extract_pdf_bytes(
                 att.raw_bytes,
                 scan_receipt=receipt,
                 source_id=sid,
                 conn=conn,
-                profiles=profile.pages,
+                profiles=page_profiles,
+                skip_pages=skip_pages or None,
+                on_page_complete=_after_page,
+                cancel_check=cancel_check,
+                job_id=job_id,
             )
+            if commit_per_page:
+                conn.commit()
+
             src_row = conn.execute(
                 "SELECT status FROM sources WHERE source_id = %s",
                 (str(sid),),
@@ -864,7 +1006,7 @@ def ingest_eml_payloads(
                     scan_verdict=receipt.verdict,
                     signature=receipt.signature,
                     quarantine_path=receipt.quarantine_path,
-                    physical_page_count=profile.physical_page_count,
+                    physical_page_count=page_count,
                     status=str(src_row["status"]) if src_row else "extracted",
                 )
             )
@@ -878,8 +1020,18 @@ def ingest_eml_payloads(
         thread_key = str(t_row["thread_key"])
         subject = str(t_row["subject"] or subject)
 
+    if cancel_check is not None and cancel_check():
+        from src.extraction.router import JobCancelledError
+
+        raise JobCancelledError("Job cancelled before indexing")
+
+    if on_stage is not None:
+        on_stage("INDEXING", thread_id, ingested_sources[0].source_id if ingested_sources else None, processed_pages_done, total_pages_seen)
+
     # Index only non-quarantined sources + email messages
     chunks = index_thread(conn, thread_id, settings=cfg, telemetry=tel, embedder=embedder)
+    if commit_per_page:
+        conn.commit()
 
     primary_sid = next(
         (s.source_id for s in ingested_sources if s.scan_verdict == "CLEAN"),
@@ -889,6 +1041,8 @@ def ingest_eml_payloads(
     c_cnt = 0
     a_cnt = 0
     if resolve_thread:
+        if on_stage is not None:
+            on_stage("RESOLVING", thread_id, primary_sid, processed_pages_done, total_pages_seen)
         from src.qa.thread_resolver import ThreadResolver
 
         resolver = ThreadResolver(settings=cfg, telemetry=tel)
@@ -898,6 +1052,8 @@ def ingest_eml_payloads(
         q_cnt = len(res.extracted_questions)
         c_cnt = len(res.active_constraints)
         a_cnt = len(res.ambiguities)
+        if commit_per_page:
+            conn.commit()
 
     msg_count = len(get_thread_messages(conn, thread_id))
     return IngestThreadSummary(
@@ -988,20 +1144,24 @@ def retry_needs_review_pages(
         ).fetchall()
         table_rows = conn.execute(
             """
-            SELECT physical_page_num, table_id, flattened_headers,
-                   rows_json, row_count, col_count
-            FROM structured_tables
-            WHERE source_id = %s
-            ORDER BY physical_page_num ASC, table_id ASC
+            SELECT st.physical_page_num, st.table_id, st.flattened_headers,
+                   st.rows_json, st.row_count, st.col_count
+            FROM structured_tables st
+            LEFT JOIN extraction_runs er ON er.run_id = st.extraction_run_id
+            WHERE st.source_id = %s
+              AND (st.extraction_run_id IS NULL OR er.is_current = TRUE)
+            ORDER BY st.physical_page_num ASC, st.table_id ASC
             """,
             (str(source_id),),
         ).fetchall()
         unit_rows = conn.execute(
             """
-            SELECT physical_page_num, unit_id, unit_type, content_text, extractor
-            FROM extracted_units
-            WHERE source_id = %s
-            ORDER BY physical_page_num ASC, unit_id ASC
+            SELECT eu.physical_page_num, eu.unit_id, eu.unit_type, eu.content_text, eu.extractor
+            FROM extracted_units eu
+            LEFT JOIN extraction_runs er ON er.run_id = eu.extraction_run_id
+            WHERE eu.source_id = %s
+              AND (eu.extraction_run_id IS NULL OR er.is_current = TRUE)
+            ORDER BY eu.physical_page_num ASC, eu.unit_id ASC
             """,
             (str(source_id),),
         ).fetchall()
@@ -1174,23 +1334,32 @@ def retry_needs_review_pages(
                 (str(source_id), pnum),
             )
             ExtractionRouter._persist_page_result(conn, source_id, routed)
+            stitch_source_tables(conn, source_id)
 
             page_units = conn.execute(
                 """
-                SELECT unit_id, physical_page_num, unit_type, heading_path, content_text, bbox_json
-                FROM extracted_units
-                WHERE source_id = %s AND physical_page_num = %s
-                ORDER BY unit_id
+                SELECT eu.unit_id, eu.physical_page_num, eu.unit_type, eu.heading_path,
+                       eu.content_text, eu.bbox_json, eu.extraction_run_id
+                FROM extracted_units eu
+                LEFT JOIN extraction_runs er ON er.run_id = eu.extraction_run_id
+                WHERE eu.source_id = %s AND eu.physical_page_num = %s
+                  AND (eu.extraction_run_id IS NULL OR er.is_current = TRUE)
+                ORDER BY eu.unit_id
                 """,
                 (str(source_id), pnum),
             ).fetchall()
             page_tables = conn.execute(
                 """
-                SELECT table_id, physical_page_num, table_title, flattened_headers,
-                       rows_json, markdown_text, detected_unit
-                FROM structured_tables
-                WHERE source_id = %s AND physical_page_num = %s
-                ORDER BY table_id
+                SELECT st.table_id, st.physical_page_num, st.table_title, st.flattened_headers,
+                       st.rows_json, st.markdown_text, st.detected_unit, st.bbox_json,
+                       st.extraction_run_id, st.logical_table_id,
+                       ts.segment_order, ts.inherited_heading_path
+                FROM structured_tables st
+                LEFT JOIN extraction_runs er ON er.run_id = st.extraction_run_id
+                LEFT JOIN table_segments ts ON ts.table_id = st.table_id
+                WHERE st.source_id = %s AND st.physical_page_num = %s
+                  AND (st.extraction_run_id IS NULL OR er.is_current = TRUE)
+                ORDER BY st.table_id
                 """,
                 (str(source_id), pnum),
             ).fetchall()
@@ -1235,3 +1404,253 @@ def retry_needs_review_pages(
         still_needs_review=still_needs_review,
         updated_chunks=updated_chunks,
     )
+
+
+def list_page_extraction_runs(
+    conn: psycopg.Connection,
+    source_id: UUID,
+    physical_page_num: int,
+) -> list[dict[str, Any]]:
+    """List immutable extraction run history for one page alongside unit/table/finding counts."""
+    rows = conn.execute(
+        """
+        SELECT er.run_id, er.source_id, er.physical_page_num, er.version_num, er.job_id,
+               er.selected_tool, er.extractor_version, er.escalated_to_vlm, er.status,
+               er.ink_coverage_ratio, er.extracted_bbox_coverage, er.confidence,
+               er.completeness_passed, er.issues_json, er.is_current,
+               er.superseded_by_run_id, er.notes, er.created_at,
+               (SELECT COUNT(*) FROM extracted_units eu WHERE eu.extraction_run_id = er.run_id) AS unit_count,
+               (SELECT COUNT(*) FROM structured_tables st WHERE st.extraction_run_id = er.run_id) AS table_count,
+               (SELECT COUNT(*) FROM validation_findings vf WHERE vf.run_id = er.run_id AND vf.resolved = FALSE) AS open_findings
+        FROM extraction_runs er
+        WHERE er.source_id = %s AND er.physical_page_num = %s
+        ORDER BY er.version_num DESC
+        """,
+        (str(source_id), physical_page_num),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["run_id"] = str(item["run_id"])
+        item["source_id"] = str(item["source_id"])
+        item["job_id"] = str(item["job_id"]) if item.get("job_id") else None
+        item["superseded_by_run_id"] = (
+            str(item["superseded_by_run_id"]) if item.get("superseded_by_run_id") else None
+        )
+        if item.get("created_at") is not None:
+            item["created_at"] = item["created_at"].isoformat()
+        out.append(item)
+    return out
+
+
+def rollback_page_extraction_run(
+    conn: psycopg.Connection,
+    source_id: UUID,
+    physical_page_num: int,
+    target_run_id: UUID,
+    *,
+    settings: Settings | None = None,
+    telemetry: TelemetryLogger | None = None,
+) -> dict[str, Any]:
+    """Non-destructively switch page_manifest.current_run_id to a historical run and rebuild that page's chunks."""
+    cfg = settings or get_settings()
+    src = conn.execute(
+        "SELECT source_id, thread_id, attachment_filename FROM sources WHERE source_id = %s",
+        (str(source_id),),
+    ).fetchone()
+    if src is None:
+        raise ValueError(f"Unknown source_id: {source_id}")
+
+    target = conn.execute(
+        """
+        SELECT run_id, version_num, selected_tool, escalated_to_vlm,
+               ink_coverage_ratio, extracted_bbox_coverage, confidence, status
+        FROM extraction_runs
+        WHERE run_id = %s AND source_id = %s AND physical_page_num = %s
+        """,
+        (str(target_run_id), str(source_id), physical_page_num),
+    ).fetchone()
+    if target is None:
+        raise ValueError(
+            f"Run {target_run_id} not found for source {source_id} page {physical_page_num}"
+        )
+
+    conn.execute(
+        """
+        UPDATE extraction_runs
+        SET is_current = FALSE
+        WHERE source_id = %s AND physical_page_num = %s AND is_current = TRUE
+        """,
+        (str(source_id), physical_page_num),
+    )
+    conn.execute(
+        "UPDATE extraction_runs SET is_current = TRUE WHERE run_id = %s",
+        (str(target_run_id),),
+    )
+    conn.execute(
+        """
+        UPDATE page_manifest
+        SET current_run_id = %s,
+            selected_tool = %s,
+            escalated_to_vlm = %s,
+            ink_coverage_ratio = %s,
+            extracted_bbox_coverage = %s,
+            confidence = %s,
+            status = %s
+        WHERE source_id = %s AND physical_page_num = %s
+        """,
+        (
+            str(target_run_id),
+            target["selected_tool"],
+            bool(target["escalated_to_vlm"]),
+            target["ink_coverage_ratio"],
+            target["extracted_bbox_coverage"],
+            target["confidence"],
+            target["status"],
+            str(source_id),
+            physical_page_num,
+        ),
+    )
+
+    conn.execute(
+        "DELETE FROM chunks WHERE source_id = %s AND physical_page_num = %s",
+        (str(source_id), physical_page_num),
+    )
+    stitch_source_tables(conn, source_id)
+
+    page_units = conn.execute(
+        """
+        SELECT unit_id, physical_page_num, unit_type, heading_path,
+               content_text, bbox_json, extraction_run_id
+        FROM extracted_units
+        WHERE source_id = %s AND physical_page_num = %s AND extraction_run_id = %s
+        ORDER BY unit_id
+        """,
+        (str(source_id), physical_page_num, str(target_run_id)),
+    ).fetchall()
+    page_tables = conn.execute(
+        """
+        SELECT st.table_id, st.physical_page_num, st.table_title, st.flattened_headers,
+               st.rows_json, st.markdown_text, st.detected_unit, st.bbox_json,
+               st.extraction_run_id, st.logical_table_id,
+               ts.segment_order, ts.inherited_heading_path
+        FROM structured_tables st
+        LEFT JOIN table_segments ts ON ts.table_id = st.table_id
+        WHERE st.source_id = %s AND st.physical_page_num = %s AND st.extraction_run_id = %s
+        ORDER BY st.table_id
+        """,
+        (str(source_id), physical_page_num, str(target_run_id)),
+    ).fetchall()
+    page_tables_boxed = _attach_cached_table_bboxes(cfg.extraction_cache_dir, page_tables)
+
+    thread_id = UUID(str(src["thread_id"])) if src["thread_id"] else None
+    att_name = str(src["attachment_filename"] or "")
+    chunker = BGEChunker(cfg)
+    embedder = BGEEmbedder(cfg, telemetry=telemetry)
+    unit_chunks = chunker.chunk_extracted_units(
+        page_units,
+        thread_id=thread_id,
+        source_id=source_id,
+        attachment_filename=att_name,
+    )
+    table_chunks = chunker.chunk_structured_tables(
+        page_tables_boxed,
+        thread_id=thread_id,
+        source_id=source_id,
+        attachment_filename=att_name,
+        units=page_units,
+    )
+    page_chunks = [*unit_chunks, *table_chunks]
+    inserted_ids = embedder.index_chunks(
+        conn,
+        page_chunks,
+        source_id=source_id,
+        thread_id=thread_id,
+        replace_existing=False,
+    )
+    return {
+        "source_id": str(source_id),
+        "physical_page_num": physical_page_num,
+        "restored_run_id": str(target_run_id),
+        "version_num": int(target["version_num"]),
+        "status": target["status"],
+        "selected_tool": target["selected_tool"],
+        "restored_units": len(page_units),
+        "restored_tables": len(page_tables),
+        "reindexed_chunks": len(inserted_ids),
+    }
+
+
+def list_source_logical_tables(
+    conn: psycopg.Connection,
+    source_id: UUID,
+) -> list[dict[str, Any]]:
+    """List logical tables and their ordered physical segments for a PDF source."""
+    lt_rows = conn.execute(
+        """
+        SELECT logical_table_id, source_id, canonical_title, heading_path,
+               detected_unit, col_count, flattened_headers, start_page_num,
+               end_page_num, segment_count, total_rows, stitch_confidence,
+               stitch_status, created_at
+        FROM logical_tables
+        WHERE source_id = %s
+        ORDER BY start_page_num ASC, logical_table_id ASC
+        """,
+        (str(source_id),),
+    ).fetchall()
+    if not lt_rows:
+        return []
+
+    seg_rows = conn.execute(
+        """
+        SELECT ts.segment_id, ts.logical_table_id, ts.table_id, ts.physical_page_num,
+               ts.segment_order, ts.match_confidence, ts.match_reasons_json,
+               ts.inherited_heading_path, st.table_title, st.row_count, st.col_count
+        FROM table_segments ts
+        JOIN structured_tables st ON st.table_id = ts.table_id
+        WHERE ts.source_id = %s
+        ORDER BY ts.logical_table_id, ts.segment_order ASC
+        """,
+        (str(source_id),),
+    ).fetchall()
+    segs_by_lt: dict[str, list[dict[str, Any]]] = {}
+    for sr in seg_rows:
+        lid = str(sr["logical_table_id"])
+        segs_by_lt.setdefault(lid, []).append(
+            {
+                "segment_id": str(sr["segment_id"]),
+                "table_id": str(sr["table_id"]),
+                "physical_page_num": int(sr["physical_page_num"]),
+                "segment_order": int(sr["segment_order"]),
+                "match_confidence": float(sr["match_confidence"]),
+                "match_reasons": sr["match_reasons_json"] or [],
+                "inherited_heading_path": sr["inherited_heading_path"],
+                "table_title": sr["table_title"],
+                "row_count": int(sr["row_count"] or 0),
+                "col_count": int(sr["col_count"] or 0),
+            }
+        )
+
+    out: list[dict[str, Any]] = []
+    for lt in lt_rows:
+        lid = str(lt["logical_table_id"])
+        out.append(
+            {
+                "logical_table_id": lid,
+                "source_id": str(lt["source_id"]),
+                "canonical_title": lt["canonical_title"],
+                "heading_path": lt["heading_path"],
+                "detected_unit": lt["detected_unit"],
+                "col_count": int(lt["col_count"] or 0),
+                "flattened_headers": lt["flattened_headers"] or [],
+                "start_page_num": int(lt["start_page_num"]),
+                "end_page_num": int(lt["end_page_num"]),
+                "segment_count": int(lt["segment_count"]),
+                "total_rows": int(lt["total_rows"] or 0),
+                "stitch_confidence": float(lt["stitch_confidence"]),
+                "stitch_status": lt["stitch_status"],
+                "created_at": lt["created_at"].isoformat() if lt.get("created_at") else None,
+                "segments": segs_by_lt.get(lid, []),
+            }
+        )
+    return out

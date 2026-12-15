@@ -1442,3 +1442,269 @@ def test_step4_phrase_constraints_preserve_comparison_tables_and_incidental_word
         assert draft_cid not in sec_cids
 
 
+def test_exact_lookup_token_extraction_excludes_bare_digits() -> None:
+    """Verify 1-2 digit bare ints are excluded while compound labels, IDs, and currency/decimals stay."""
+    from src.qa.retriever import extract_exact_lookup_tokens, extract_positional_page_cues
+
+    query = (
+        "Compare Figure 2 and Table 4 from Note 27 with Top 10 items under Plan B "
+        "for $5 and 2.4% at £14,825.50 (2025) under SOC2-STR-88412."
+    )
+    tokens = extract_exact_lookup_tokens(query)
+    for forbidden in ("2", "4", "10", "27", "5"):
+        assert forbidden not in tokens
+    for expected in ("Figure 2", "Table 4", "Note 27", "Plan B", "SOC2-STR-88412", "$5", "2.4%", "£14,825.50", "14825.50", "2025"):
+        assert expected in tokens
+
+    wants_final, pages = extract_positional_page_cues("Check the final page, first page, and page 144.")
+    assert wants_final is True
+    assert pages == [1, 144]
+
+
+def test_exact_word_boundary_ordering_and_positional_page_cues(tmp_path: Path) -> None:
+    """Verify word-boundary exact lookup avoids Figure 20 / stray '2', and positional cues retrieve MAX/1/N pages."""
+    from email.message import EmailMessage
+    from uuid import uuid4
+
+    from src.db.repository import create_source_record, resolve_or_create_thread, upsert_thread_messages
+    from src.indexing.chunker import ChunkRecord
+    from src.indexing.embedder import BGEEmbedder
+    from src.intake.email_parser import ExtractedAttachment, parse_eml_bytes
+    from src.qa.retriever import HybridRetriever
+
+    settings = Settings(
+        local_only=True,
+        data_dir=tmp_path,
+        raw_attachments_dir=tmp_path / "raw",
+        quarantine_dir=tmp_path / "quarantine",
+    )
+    embedder = BGEEmbedder(settings=settings)
+
+    eml = EmailMessage()
+    eml["Message-ID"] = f"<pos-exact-{uuid4().hex[:8]}@example.com>"
+    eml["From"] = "Audit <audit@example.com>"
+    eml["To"] = "Finance <fin@example.com>"
+    eml["Subject"] = "Positional & Word-Boundary Test"
+    eml["Date"] = "Sun, 13 Dec 2026 10:00:00 +0000"
+    eml.set_content("Please check Figure 2 and the final page email.")
+    parsed = parse_eml_bytes(eml.as_bytes(), "pos_exact.eml")
+
+    c_p1 = uuid4()
+    c_p2 = uuid4()
+    c_p3 = uuid4()
+    c_p4 = uuid4()
+    c_p25 = uuid4()
+    tid = None
+
+    with get_connection(settings) as conn:
+        try:
+            tid = resolve_or_create_thread(conn, parsed)
+            upsert_thread_messages(conn, tid, parsed.messages)
+            att = ExtractedAttachment(
+                filename="report.pdf",
+                content_type="application/pdf",
+                raw_bytes=b"%PDF-1.4-pos",
+                sha256=("pos" + uuid4().hex * 2)[:64],
+                byte_size=12,
+            )
+            sid = create_source_record(conn, thread=parsed, attachment=att, thread_id=tid, status="indexed")
+            chunks = [
+                ChunkRecord(
+                    chunk_id=c_p1,
+                    thread_id=tid,
+                    source_id=sid,
+                    physical_page_num=1,
+                    chunk_type="prose",
+                    token_count=16,
+                    content_text="Opening cover page 2 with HC 1244 executive preface.",
+                ),
+                ChunkRecord(
+                    chunk_id=c_p2,
+                    thread_id=tid,
+                    source_id=sid,
+                    physical_page_num=2,
+                    chunk_type="prose",
+                    token_count=16,
+                    content_text="Figure 20: Liabilities schedule 2 and Figure 200 overview.",
+                ),
+                ChunkRecord(
+                    chunk_id=c_p3,
+                    thread_id=tid,
+                    source_id=sid,
+                    physical_page_num=3,
+                    chunk_type="table_row_group",
+                    token_count=20,
+                    content_text="Figure 2: Group Assets overview totaling £28.9bn.",
+                ),
+                ChunkRecord(
+                    chunk_id=c_p4,
+                    thread_id=tid,
+                    source_id=sid,
+                    physical_page_num=4,
+                    chunk_type="prose",
+                    token_count=14,
+                    content_text="OGL copyright notice public.enquiries@example.com.",
+                ),
+                ChunkRecord(
+                    chunk_id=c_p25,
+                    thread_id=tid,
+                    source_id=sid,
+                    physical_page_num=25,
+                    chunk_type="prose",
+                    token_count=16,
+                    content_text="General enquiries email: public.enquiries@example.com, London SW1A.",
+                ),
+            ]
+            embedder.index_chunks(conn, chunks, source_id=sid, thread_id=tid)
+            conn.commit()
+
+            retriever = HybridRetriever(settings=settings, embedder=embedder)
+
+            exact_rows = retriever._exact_lookup_search(
+                conn,
+                "Compare Figure 2 assets",
+                "c.thread_id = %s",
+                [str(tid)],
+                limit=10,
+            )
+            exact_ids = [UUID(str(r["chunk_id"])) for r in exact_rows]
+            assert c_p3 in exact_ids
+            assert c_p1 not in exact_ids
+            assert c_p2 not in exact_ids
+
+            fig2_res = retriever.retrieve(conn, "Compare Figure 2 assets", thread_id=tid, top_k=3, use_reranker=False)
+            assert any(c.chunk_id == c_p3 and "exact" in c.matched_signals for c in fig2_res.chunks)
+
+            final_res = retriever.retrieve(
+                conn,
+                "Identify the public enquiries email on the final page.",
+                thread_id=tid,
+                top_k=3,
+                use_reranker=False,
+            )
+            assert any(c.chunk_id == c_p25 and "positional" in c.matched_signals for c in final_res.chunks)
+
+            first_res = retriever.retrieve(
+                conn,
+                "What appears on the first page?",
+                thread_id=tid,
+                top_k=3,
+                use_reranker=False,
+            )
+            assert any(c.chunk_id == c_p1 and "positional" in c.matched_signals for c in first_res.chunks)
+
+            page2_res = retriever.retrieve(
+                conn,
+                "What is shown on page 2?",
+                thread_id=tid,
+                top_k=3,
+                use_reranker=False,
+            )
+            assert any(c.chunk_id == c_p2 and "positional" in c.matched_signals for c in page2_res.chunks)
+        finally:
+            if tid is not None:
+                conn.execute("DELETE FROM threads WHERE thread_id = %s", (str(tid),))
+                conn.commit()
+
+
+def test_verifier_grounds_physical_page_num_in_chunk_corpus(tmp_path: Path) -> None:
+    """Verify AnswerVerifier grounds a cited chunk's physical_page_num metadata in _chunk_corpus()."""
+    from email.message import EmailMessage
+    from uuid import uuid4
+
+    from src.db.repository import create_source_record, resolve_or_create_thread, upsert_thread_messages
+    from src.indexing.chunker import ChunkRecord
+    from src.indexing.embedder import BGEEmbedder
+    from src.intake.email_parser import ExtractedAttachment, parse_eml_bytes
+    from src.qa.verifier import AnswerVerifier, CandidateAnswer, ReportedValue
+
+    settings = Settings(
+        local_only=True,
+        data_dir=tmp_path,
+        raw_attachments_dir=tmp_path / "raw",
+        quarantine_dir=tmp_path / "quarantine",
+    )
+    embedder = BGEEmbedder(settings=settings)
+
+    eml = EmailMessage()
+    eml["Message-ID"] = f"<pnum-ground-{uuid4().hex[:8]}@example.com>"
+    eml["From"] = "Ops <ops@example.com>"
+    eml["To"] = "Audit <audit@example.com>"
+    eml["Subject"] = "Physical Page Grounding"
+    eml["Date"] = "Mon, 14 Dec 2026 09:00:00 +0000"
+    eml.set_content("Confirm email and page number.")
+    parsed = parse_eml_bytes(eml.as_bytes(), "pnum.eml")
+
+    cid = uuid4()
+    tid = None
+    with get_connection(settings) as conn:
+        try:
+            tid = resolve_or_create_thread(conn, parsed)
+            upsert_thread_messages(conn, tid, parsed.messages)
+            att = ExtractedAttachment(
+                filename="back_cover.pdf",
+                content_type="application/pdf",
+                raw_bytes=b"%PDF-1.4-pnum",
+                sha256=("pnm" + uuid4().hex * 2)[:64],
+                byte_size=13,
+            )
+            sid = create_source_record(conn, thread=parsed, attachment=att, thread_id=tid, status="indexed")
+            embedder.index_chunks(
+                conn,
+                [
+                    ChunkRecord(
+                        chunk_id=cid,
+                        thread_id=tid,
+                        source_id=sid,
+                        physical_page_num=25,
+                        chunk_type="prose",
+                        token_count=10,
+                        content_text="Public contact: helpdesk@example.org",
+                    )
+                ],
+                source_id=sid,
+                thread_id=tid,
+            )
+            conn.commit()
+
+            verifier = AnswerVerifier()
+            ok_candidate = CandidateAnswer(
+                question_text="What is the public contact email and physical PDF page number?",
+                answer_text="The email is helpdesk@example.org on physical page 25.",
+                is_supported=True,
+                reported_values=[
+                    ReportedValue(label="Email", raw_text="helpdesk@example.org", chunk_id=cid),
+                    ReportedValue(
+                        label="Physical PDF page number",
+                        raw_text="25",
+                        entity="back_cover.pdf",
+                        chunk_id=cid,
+                    ),
+                ],
+                cited_chunk_ids=[cid],
+            )
+            verified = verifier.verify(conn, ok_candidate, thread_id=tid, source_id=sid)
+            assert verified.status == "VERIFIED"
+            assert verified.verifier_checks.passed is True
+            assert verified.verifier_checks.checks["verbatim_value_fidelity"] is True
+
+            bad_candidate = CandidateAnswer(
+                question_text="What is the public contact email and physical PDF page number?",
+                answer_text="The email is helpdesk@example.org on physical page 26.",
+                is_supported=True,
+                reported_values=[
+                    ReportedValue(label="Email", raw_text="helpdesk@example.org", chunk_id=cid),
+                    ReportedValue(label="Physical PDF page number", raw_text="26", chunk_id=cid),
+                ],
+                cited_chunk_ids=[cid],
+            )
+            rejected = verifier.verify(conn, bad_candidate, thread_id=tid, source_id=sid)
+            assert rejected.status == "UNSUPPORTED"
+            assert rejected.verifier_checks.checks["verbatim_value_fidelity"] is False
+        finally:
+            if tid is not None:
+                conn.execute("DELETE FROM threads WHERE thread_id = %s", (str(tid),))
+                conn.commit()
+
+
+

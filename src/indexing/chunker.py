@@ -26,8 +26,10 @@ class ChunkRecord(BaseModel):
     physical_page_num: int | None = None
     chunk_type: ChunkType
     parent_table_id: UUID | None = None
+    logical_table_id: UUID | None = None
     token_count: int = Field(ge=0, le=420)
     content_text: str
+    extraction_run_id: UUID | None = None
     metadata_json: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -327,6 +329,12 @@ class BGEChunker:
                     prose_groups.append((heading_path, [content], [str(u.get("unit_id", ""))]))
 
             # 1. Prose chunks grouped by heading hierarchy with ~50-token overlap
+            page_run_id_raw = next(
+                (u.get("extraction_run_id") for u in page_units if u.get("extraction_run_id")),
+                None,
+            )
+            page_run_id = UUID(str(page_run_id_raw)) if page_run_id_raw else None
+
             for heading_path, texts, unit_ids in prose_groups:
                 prefix = f"[Section: {heading_path}]\n" if heading_path else ""
                 combined = "\n\n".join(texts)
@@ -347,6 +355,7 @@ class BGEChunker:
                             parent_table_id=None,
                             token_count=tok_cnt,
                             content_text=piece,
+                            extraction_run_id=page_run_id,
                             metadata_json={
                                 "heading_path": heading_path,
                                 "attachment_filename": attachment_filename,
@@ -357,6 +366,8 @@ class BGEChunker:
 
             # 2. Figure / chart chunks
             for fig in figure_units:
+                fig_run_raw = fig.get("extraction_run_id") or page_run_id_raw
+                fig_run_id = UUID(str(fig_run_raw)) if fig_run_raw else None
                 heading_path = fig.get("heading_path")
                 prefix = f"[Figure | Section: {heading_path}]\n" if heading_path else "[Figure]\n"
                 for piece in split_text_token_safe(
@@ -376,6 +387,7 @@ class BGEChunker:
                             parent_table_id=None,
                             token_count=tok_cnt,
                             content_text=piece,
+                            extraction_run_id=fig_run_id,
                             metadata_json={
                                 "heading_path": heading_path,
                                 "attachment_filename": attachment_filename,
@@ -405,6 +417,10 @@ class BGEChunker:
 
         for tbl in tables:
             table_id = UUID(str(tbl["table_id"]))
+            tbl_run_raw = tbl.get("extraction_run_id")
+            tbl_run_id = UUID(str(tbl_run_raw)) if tbl_run_raw else None
+            tbl_logical_raw = tbl.get("logical_table_id")
+            tbl_logical_id = UUID(str(tbl_logical_raw)) if tbl_logical_raw else None
             pnum = int(tbl["physical_page_num"])
             table_title = tbl.get("table_title")
             detected_unit = tbl.get("detected_unit")
@@ -422,6 +438,9 @@ class BGEChunker:
             heading_path, linked_unit_ids = _resolve_table_heading_context(
                 tbl, units_by_page.get(pnum, [])
             )
+            inherited_hp = str(tbl.get("inherited_heading_path") or "").strip() or None
+            if inherited_hp and (heading_path is None or int(tbl.get("segment_order") or 1) > 1):
+                heading_path = inherited_hp
 
             norm_headers = [
                 str(headers[i] if i < len(headers) else f"col_{i + 1}")
@@ -450,6 +469,8 @@ class BGEChunker:
                 "detected_unit": detected_unit,
                 "attachment_filename": attachment_filename,
                 "total_rows": len(rows),
+                "logical_table_id": str(tbl_logical_id) if tbl_logical_id else None,
+                "segment_order": tbl.get("segment_order"),
             }
 
             if not rows:
@@ -461,8 +482,10 @@ class BGEChunker:
                         physical_page_num=pnum,
                         chunk_type="table_row_group",
                         parent_table_id=table_id,
+                        logical_table_id=tbl_logical_id,
                         token_count=tok_cnt,
                         content_text=header_block,
+                        extraction_run_id=tbl_run_id,
                         metadata_json={
                             **base_meta,
                             "row_start": 0,
@@ -487,8 +510,10 @@ class BGEChunker:
                         physical_page_num=pnum,
                         chunk_type="table_row_group",
                         parent_table_id=table_id,
+                        logical_table_id=tbl_logical_id,
                         token_count=tok_cnt,
                         content_text=content,
+                        extraction_run_id=tbl_run_id,
                         metadata_json={
                             **base_meta,
                             "row_start": group_start,
@@ -528,8 +553,10 @@ class BGEChunker:
                                 physical_page_num=pnum,
                                 chunk_type="table_row_group",
                                 parent_table_id=table_id,
+                                logical_table_id=tbl_logical_id,
                                 token_count=count_tokens(piece, self.model_name),
                                 content_text=piece,
+                                extraction_run_id=tbl_run_id,
                                 metadata_json={
                                     **base_meta,
                                     "row_start": r_idx,

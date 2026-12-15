@@ -12,25 +12,45 @@ from uuid import UUID
 import cv2
 import numpy as np
 import pymupdf
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from src.config import Settings, get_settings
-from src.db.connection import apply_schema, get_connection
+from src.db.connection import apply_schema, close_pools, pooled_connection
 from src.db.repository import (
     IngestThreadSummary,
     get_thread_messages,
     get_thread_sources,
     ingest_eml_payloads,
+    list_page_extraction_runs,
+    list_source_logical_tables,
+    rollback_page_extraction_run,
     verify_readback,
 )
 from src.extraction.router import auto_deskew_png
-from src.intake.malware_scanner import ClamAVUnavailableError
+from src.intake.malware_scanner import ClamAVScanner, ClamAVUnavailableError
+from src.jobs.queue import (
+    IdempotencyConflictError,
+    JobNotCancellableError,
+    JobNotFoundError,
+    JobQueue,
+    JobRecord,
+)
 from src.qa.retriever import HybridRetriever
 from src.qa.thread_resolver import ThreadResolver
 from src.qa.verifier import QAPipeline, VerifiedAnswer
+from src.security import (
+    TenantContext,
+    authenticate_request,
+    configure_logging,
+    get_request_id,
+    record_audit_log,
+    reset_request_id,
+    set_request_id,
+)
 from src.telemetry import TelemetryLogger
+from src.worker import JobWorker
 
 UI_HTML_PATH = Path(__file__).with_name("ui") / "index.html"
 
@@ -41,6 +61,12 @@ class AskRequest(BaseModel):
     thread_id: UUID
     question_text: str = Field(min_length=1)
     use_reranker: bool = True
+
+
+class RollbackExtractionRequest(BaseModel):
+    """Target historical run_id for non-destructive page extraction rollback."""
+
+    run_id: UUID
 
 
 class CitedEvidenceSnippet(BaseModel):
@@ -60,6 +86,72 @@ class EnrichedAnswerResponse(BaseModel):
 
     answer: VerifiedAnswer
     evidence: list[CitedEvidenceSnippet] = Field(default_factory=list)
+
+
+class JobSubmitResponse(BaseModel):
+    """202 Accepted response for asynchronous document ingestion jobs."""
+
+    job_id: UUID
+    status: str
+    status_url: str
+    idempotency_key: str | None = None
+    reused: bool = False
+    created_at: str
+
+
+class JobStatusResponse(BaseModel):
+    """Public status/progress view of a durable processing job (no internal filesystem paths)."""
+
+    job_id: UUID
+    idempotency_key: str | None = None
+    workflow_type: str
+    status: str
+    current_stage: str
+    thread_id: UUID | None = None
+    source_id: UUID | None = None
+    total_pages: int = 0
+    processed_pages: int = 0
+    progress_pct: float = 0.0
+    checkpoints_completed: int = 0
+    retry_count: int = 0
+    max_retries: int = 3
+    cancel_requested: bool = False
+    error_code: str | None = None
+    error_summary: str | None = None
+    result_json: dict[str, Any] | None = None
+    created_at: str
+    started_at: str | None = None
+    finished_at: str | None = None
+    updated_at: str
+
+
+def _to_job_status_response(job: JobRecord, checkpoints_completed: int = 0) -> JobStatusResponse:
+    total = max(0, job.total_pages)
+    done = max(0, job.processed_pages)
+    pct = 100.0 if job.status == "COMPLETED" else (round(min(100.0, (done / total) * 100.0), 1) if total > 0 else 0.0)
+    return JobStatusResponse(
+        job_id=job.job_id,
+        idempotency_key=job.idempotency_key,
+        workflow_type=job.workflow_type,
+        status=job.status,
+        current_stage=job.current_stage,
+        thread_id=job.thread_id,
+        source_id=job.source_id,
+        total_pages=total,
+        processed_pages=done,
+        progress_pct=pct,
+        checkpoints_completed=checkpoints_completed,
+        retry_count=job.retry_count,
+        max_retries=job.max_retries,
+        cancel_requested=job.cancel_requested,
+        error_code=job.error_code,
+        error_summary=job.error_summary,
+        result_json=job.result_json,
+        created_at=job.created_at.isoformat(),
+        started_at=job.started_at.isoformat() if job.started_at else None,
+        finished_at=job.finished_at.isoformat() if job.finished_at else None,
+        updated_at=job.updated_at.isoformat(),
+    )
 
 
 def _normalize_bbox(bbox_json: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -287,21 +379,92 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     """Create configured FastAPI application (supports test settings injection)."""
     cfg = settings or get_settings()
 
+    embedded_worker: JobWorker | None = None
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        nonlocal embedded_worker
+        configure_logging(json_logs=cfg.log_format_json)
         cfg.ensure_directories()
         try:
             apply_schema(settings=cfg)
         except Exception:
             # Allow app creation even if DB boots concurrently; endpoints handle DB errors cleanly.
             pass
-        yield
+        if cfg.enable_embedded_worker:
+            embedded_worker = JobWorker(
+                cfg,
+                poll_interval_seconds=0.25,
+                apply_schema_on_start=False,
+            )
+            embedded_worker.start_background()
+        try:
+            yield
+        finally:
+            if embedded_worker is not None:
+                embedded_worker.stop(timeout=10.0)
+                embedded_worker = None
+            close_pools()
 
     application = FastAPI(
         title="Autonomous Email-to-Answer Intelligence Subsystem",
         version="0.1.0",
         lifespan=lifespan,
     )
+
+    @application.middleware("http")
+    async def correlation_and_auth_middleware(request: Request, call_next: Any) -> Response:
+        req_token = set_request_id(request.headers.get("X-Request-ID"))
+        req_id = get_request_id()
+        try:
+            if request.url.path.startswith("/api/"):
+                try:
+                    request.state.tenant = authenticate_request(request, cfg)
+                except HTTPException as exc:
+                    resp = JSONResponse(
+                        status_code=exc.status_code,
+                        content={"detail": exc.detail},
+                        headers=dict(exc.headers or {}),
+                    )
+                    resp.headers["X-Request-ID"] = req_id
+                    return resp
+            else:
+                request.state.tenant = TenantContext()
+
+            response = await call_next(request)
+            response.headers["X-Request-ID"] = req_id
+            return response
+        finally:
+            reset_request_id(req_token)
+
+    def _req_tenant(request: Request) -> TenantContext:
+        return getattr(request.state, "tenant", None) or TenantContext()
+
+    @application.get("/healthz")
+    def healthz() -> Response:
+        db_ok = False
+        clamav_ok = False
+        try:
+            with pooled_connection(cfg) as conn:
+                conn.execute("SELECT 1").fetchone()
+                db_ok = True
+        except Exception:
+            db_ok = False
+        try:
+            ClamAVScanner(cfg).ping()
+            clamav_ok = True
+        except Exception:
+            clamav_ok = False
+        status_code = 200 if (db_ok and clamav_ok) else 503
+        return JSONResponse(
+            status_code=status_code,
+            content={
+                "status": "ok" if status_code == 200 else "degraded",
+                "postgres": db_ok,
+                "clamav": clamav_ok,
+                "auth_enabled": cfg.api_auth_enabled,
+            },
+        )
 
     @application.get("/", response_class=HTMLResponse)
     def serve_ui() -> Any:
@@ -310,17 +473,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return FileResponse(UI_HTML_PATH, media_type="text/html")
 
     @application.post("/api/ingest", response_model=IngestThreadSummary)
-    async def api_ingest(files: list[UploadFile] = File(...)) -> IngestThreadSummary:
+    async def api_ingest(
+        request: Request,
+        files: list[UploadFile] = File(...),
+    ) -> IngestThreadSummary:
         payloads: list[tuple[str, bytes]] = []
+        total_size = 0
         for f in files:
             raw = await f.read()
+            total_size += len(raw)
+            if total_size > cfg.max_upload_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Uploaded payload exceeds limit ({cfg.max_upload_bytes} bytes)",
+                )
             payloads.append((f.filename or "upload.eml", raw))
         if not payloads:
             raise HTTPException(status_code=400, detail="No .eml files uploaded")
 
+        tenant = _req_tenant(request)
         try:
-            with get_connection(cfg) as conn:
+            with pooled_connection(cfg) as conn:
                 summary = ingest_eml_payloads(conn, payloads, settings=cfg)
+                record_audit_log(
+                    conn,
+                    tenant_id=tenant.tenant_id,
+                    actor=tenant.actor,
+                    action="ingest_sync",
+                    resource_type="thread",
+                    resource_id=str(summary.thread_id),
+                    status_code=200,
+                    details={"sources": len(summary.sources), "quarantined": summary.quarantined_count},
+                )
                 conn.commit()
                 return summary
         except ClamAVUnavailableError as exc:
@@ -328,9 +512,182 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    job_queue = JobQueue(cfg)
+
+    @application.post("/api/v1/ingest", status_code=202, response_model=JobSubmitResponse)
+    async def api_v1_ingest_async(
+        request: Request,
+        files: list[UploadFile] = File(...),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> JobSubmitResponse:
+        payloads: list[tuple[str, bytes]] = []
+        total_size = 0
+        for f in files:
+            raw = await f.read()
+            total_size += len(raw)
+            if total_size > cfg.max_upload_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Uploaded payload exceeds limit ({cfg.max_upload_bytes} bytes)",
+                )
+            payloads.append((f.filename or "upload.eml", raw))
+        if not payloads:
+            raise HTTPException(status_code=400, detail="No .eml files uploaded")
+        tenant = _req_tenant(request)
+        try:
+            with pooled_connection(cfg) as conn:
+                job, created_new = job_queue.enqueue_ingest_job(
+                    conn,
+                    payloads,
+                    idempotency_key=idempotency_key,
+                )
+                record_audit_log(
+                    conn,
+                    tenant_id=tenant.tenant_id,
+                    actor=tenant.actor,
+                    action="ingest_async_enqueue",
+                    resource_type="processing_job",
+                    resource_id=str(job.job_id),
+                    status_code=202,
+                    details={"reused": not created_new},
+                )
+                conn.commit()
+        except IdempotencyConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return JobSubmitResponse(
+            job_id=job.job_id,
+            status=job.status,
+            status_url=f"/api/v1/jobs/{job.job_id}",
+            idempotency_key=job.idempotency_key,
+            reused=not created_new,
+            created_at=job.created_at.isoformat(),
+        )
+
+    @application.get("/api/v1/jobs")
+    def api_v1_list_jobs(request: Request, limit: int = 50) -> dict[str, Any]:
+        tenant = _req_tenant(request)
+        with pooled_connection(cfg) as conn:
+            jobs = [
+                j
+                for j in job_queue.list_jobs(conn, limit=limit)
+                if conn.execute(
+                    "SELECT 1 FROM processing_jobs WHERE job_id = %s AND tenant_id = %s",
+                    (str(j.job_id), str(tenant.tenant_id)),
+                ).fetchone()
+                is not None
+            ]
+            cp_rows = conn.execute(
+                """
+                SELECT job_id, COUNT(*) AS cnt
+                FROM job_page_checkpoints
+                WHERE status != 'failed'
+                GROUP BY job_id
+                """
+            ).fetchall()
+        cp_map = {str(r["job_id"]): int(r["cnt"]) for r in cp_rows}
+        return {
+            "jobs": [
+                _to_job_status_response(j, cp_map.get(str(j.job_id), 0)).model_dump(mode="json")
+                for j in jobs
+            ]
+        }
+
+    @application.get("/api/v1/jobs/{job_id}", response_model=JobStatusResponse)
+    def api_v1_get_job(request: Request, job_id: UUID) -> JobStatusResponse:
+        tenant = _req_tenant(request)
+        try:
+            with pooled_connection(cfg) as conn:
+                job = job_queue.get_job(conn, job_id)
+                owner = conn.execute(
+                    "SELECT 1 FROM processing_jobs WHERE job_id = %s AND tenant_id = %s",
+                    (str(job_id), str(tenant.tenant_id)),
+                ).fetchone()
+                if owner is None:
+                    raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+                cp_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM job_page_checkpoints WHERE job_id = %s AND status != 'failed'",
+                    (str(job_id),),
+                ).fetchone()
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return _to_job_status_response(job, int(cp_row["cnt"]) if cp_row else 0)
+
+    @application.post("/api/v1/jobs/{job_id}/cancel", response_model=JobStatusResponse)
+    def api_v1_cancel_job(request: Request, job_id: UUID) -> JobStatusResponse:
+        tenant = _req_tenant(request)
+        try:
+            with pooled_connection(cfg) as conn:
+                owner = conn.execute(
+                    "SELECT 1 FROM processing_jobs WHERE job_id = %s AND tenant_id = %s",
+                    (str(job_id), str(tenant.tenant_id)),
+                ).fetchone()
+                if owner is None:
+                    raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+                job = job_queue.request_cancel(conn, job_id)
+                cp_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM job_page_checkpoints WHERE job_id = %s AND status != 'failed'",
+                    (str(job_id),),
+                ).fetchone()
+                record_audit_log(
+                    conn,
+                    tenant_id=tenant.tenant_id,
+                    actor=tenant.actor,
+                    action="job_cancel",
+                    resource_type="processing_job",
+                    resource_id=str(job_id),
+                    status_code=200,
+                )
+                conn.commit()
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except JobNotCancellableError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return _to_job_status_response(job, int(cp_row["cnt"]) if cp_row else 0)
+
+    @application.post("/api/v1/jobs/{job_id}/retry", response_model=JobStatusResponse)
+    def api_v1_retry_job(
+        request: Request,
+        job_id: UUID,
+        reset_checkpoints: bool = False,
+    ) -> JobStatusResponse:
+        tenant = _req_tenant(request)
+        try:
+            with pooled_connection(cfg) as conn:
+                owner = conn.execute(
+                    "SELECT 1 FROM processing_jobs WHERE job_id = %s AND tenant_id = %s",
+                    (str(job_id), str(tenant.tenant_id)),
+                ).fetchone()
+                if owner is None:
+                    raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+                job = job_queue.retry_job(conn, job_id, reset_checkpoints=reset_checkpoints)
+                cp_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM job_page_checkpoints WHERE job_id = %s AND status != 'failed'",
+                    (str(job_id),),
+                ).fetchone()
+                record_audit_log(
+                    conn,
+                    tenant_id=tenant.tenant_id,
+                    actor=tenant.actor,
+                    action="job_retry",
+                    resource_type="processing_job",
+                    resource_id=str(job_id),
+                    status_code=200,
+                    details={"reset_checkpoints": reset_checkpoints},
+                )
+                conn.commit()
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except JobNotCancellableError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return _to_job_status_response(job, int(cp_row["cnt"]) if cp_row else 0)
+
     @application.get("/api/threads")
-    def api_list_threads() -> dict[str, Any]:
-        with get_connection(cfg) as conn:
+    def api_list_threads(request: Request) -> dict[str, Any]:
+        tenant = _req_tenant(request)
+        with pooled_connection(cfg) as conn:
             rows = conn.execute(
                 """
                 SELECT t.thread_id, t.thread_key, t.subject, t.created_at,
@@ -338,8 +695,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                        (SELECT COUNT(*) FROM sources s WHERE s.thread_id = t.thread_id) AS source_count,
                        (SELECT COUNT(*) FROM answers a WHERE a.thread_id = t.thread_id) AS answer_count
                 FROM threads t
+                WHERE t.tenant_id = %s
                 ORDER BY t.created_at DESC
-                """
+                """,
+                (str(tenant.tenant_id),),
             ).fetchall()
         return {
             "threads": [
@@ -357,11 +716,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @application.get("/api/threads/{thread_id}/status")
-    def api_thread_status(thread_id: UUID) -> dict[str, Any]:
-        with get_connection(cfg) as conn:
+    def api_thread_status(request: Request, thread_id: UUID) -> dict[str, Any]:
+        tenant = _req_tenant(request)
+        with pooled_connection(cfg) as conn:
             t_row = conn.execute(
-                "SELECT thread_id, thread_key, subject, created_at FROM threads WHERE thread_id = %s",
-                (str(thread_id),),
+                "SELECT thread_id, thread_key, subject, created_at FROM threads WHERE thread_id = %s AND tenant_id = %s",
+                (str(thread_id), str(tenant.tenant_id)),
             ).fetchone()
             if t_row is None:
                 raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
@@ -474,8 +834,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @application.get("/api/threads/{thread_id}/directives")
-    def api_thread_directives(thread_id: UUID) -> dict[str, Any]:
-        with get_connection(cfg) as conn:
+    def api_thread_directives(request: Request, thread_id: UUID) -> dict[str, Any]:
+        tenant = _req_tenant(request)
+        with pooled_connection(cfg) as conn:
+            if conn.execute(
+                "SELECT 1 FROM threads WHERE thread_id = %s AND tenant_id = %s",
+                (str(thread_id), str(tenant.tenant_id)),
+            ).fetchone() is None:
+                raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
             msgs = get_thread_messages(conn, thread_id)
             if not msgs:
                 raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
@@ -503,8 +869,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @application.post("/api/threads/{thread_id}/answer-all")
-    def api_answer_all(thread_id: UUID, use_reranker: bool = True) -> dict[str, Any]:
-        with get_connection(cfg) as conn:
+    def api_answer_all(request: Request, thread_id: UUID, use_reranker: bool = True) -> dict[str, Any]:
+        tenant = _req_tenant(request)
+        with pooled_connection(cfg) as conn:
+            if conn.execute(
+                "SELECT 1 FROM threads WHERE thread_id = %s AND tenant_id = %s",
+                (str(thread_id), str(tenant.tenant_id)),
+            ).fetchone() is None:
+                raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
             msgs = get_thread_messages(conn, thread_id)
             if not msgs:
                 raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
@@ -523,8 +895,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"thread_id": str(thread_id), "count": len(enriched), "answers": enriched}
 
     @application.post("/api/ask", response_model=EnrichedAnswerResponse)
-    def api_ask(req: AskRequest) -> EnrichedAnswerResponse:
-        with get_connection(cfg) as conn:
+    def api_ask(request: Request, req: AskRequest) -> EnrichedAnswerResponse:
+        tenant = _req_tenant(request)
+        with pooled_connection(cfg) as conn:
+            if conn.execute(
+                "SELECT 1 FROM threads WHERE thread_id = %s AND tenant_id = %s",
+                (str(req.thread_id), str(tenant.tenant_id)),
+            ).fetchone() is None:
+                raise HTTPException(status_code=404, detail=f"Thread {req.thread_id} not found")
             msgs = get_thread_messages(conn, req.thread_id)
             if not msgs:
                 raise HTTPException(status_code=404, detail=f"Thread {req.thread_id} not found")
@@ -547,8 +925,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return _enrich_answer(conn, ans)
 
     @application.post("/api/threads/{thread_id}/verify-readback")
-    def api_verify_readback(thread_id: UUID) -> dict[str, Any]:
-        with get_connection(cfg) as conn:
+    def api_verify_readback(request: Request, thread_id: UUID) -> dict[str, Any]:
+        tenant = _req_tenant(request)
+        with pooled_connection(cfg) as conn:
+            if conn.execute(
+                "SELECT 1 FROM threads WHERE thread_id = %s AND tenant_id = %s",
+                (str(thread_id), str(tenant.tenant_id)),
+            ).fetchone() is None:
+                raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
             msgs = get_thread_messages(conn, thread_id)
             if not msgs:
                 raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
@@ -556,8 +940,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return report.model_dump(mode="json")
 
     @application.get("/api/threads/{thread_id}/telemetry")
-    def api_thread_telemetry(thread_id: UUID) -> dict[str, Any]:
-        with get_connection(cfg) as conn:
+    def api_thread_telemetry(request: Request, thread_id: UUID) -> dict[str, Any]:
+        tenant = _req_tenant(request)
+        with pooled_connection(cfg) as conn:
+            if conn.execute(
+                "SELECT 1 FROM threads WHERE thread_id = %s AND tenant_id = %s",
+                (str(thread_id), str(tenant.tenant_id)),
+            ).fetchone() is None:
+                raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
             sources = get_thread_sources(conn, thread_id)
             source_ids = [str(s["source_id"]) for s in sources]
             if not source_ids:
@@ -605,17 +995,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"thread_id": str(thread_id), "stages": stages, "totals": totals}
 
     @application.get("/api/sources/{source_id}/pages/{page_num}/image")
-    def api_source_page_image(source_id: UUID, page_num: int) -> Response:
+    def api_source_page_image(request: Request, source_id: UUID, page_num: int) -> Response:
         if page_num < 1:
             raise HTTPException(status_code=400, detail="page_num must be >= 1")
-        with get_connection(cfg) as conn:
+        tenant = _req_tenant(request)
+        with pooled_connection(cfg) as conn:
             src_row = conn.execute(
                 """
                 SELECT source_id, sha256, raw_bytes_path, physical_page_count, attachment_filename
                 FROM sources
-                WHERE source_id = %s
+                WHERE source_id = %s AND tenant_id = %s
                 """,
-                (str(source_id),),
+                (str(source_id), str(tenant.tenant_id)),
             ).fetchone()
             if src_row is None:
                 raise HTTPException(status_code=404, detail=f"Source {source_id} not found")
@@ -634,8 +1025,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ).fetchone()
             unit_rows = conn.execute(
                 """
-                SELECT bbox_json FROM extracted_units
-                WHERE source_id = %s AND physical_page_num = %s AND bbox_json IS NOT NULL
+                SELECT eu.bbox_json
+                FROM extracted_units eu
+                LEFT JOIN extraction_runs er ON er.run_id = eu.extraction_run_id
+                WHERE eu.source_id = %s AND eu.physical_page_num = %s
+                  AND eu.bbox_json IS NOT NULL
+                  AND (eu.extraction_run_id IS NULL OR er.is_current = TRUE)
                 LIMIT 10
                 """,
                 (str(source_id), page_num),
@@ -660,17 +1055,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @application.get("/api/sources/{source_id}/pages/{page_num}/inspect")
-    def api_source_page_inspect(source_id: UUID, page_num: int) -> dict[str, Any]:
+    def api_source_page_inspect(request: Request, source_id: UUID, page_num: int) -> dict[str, Any]:
         if page_num < 1:
             raise HTTPException(status_code=400, detail="page_num must be >= 1")
-        with get_connection(cfg) as conn:
+        tenant = _req_tenant(request)
+        with pooled_connection(cfg) as conn:
             src_row = conn.execute(
                 """
                 SELECT source_id, thread_id, attachment_filename, physical_page_count, sha256, status
                 FROM sources
-                WHERE source_id = %s
+                WHERE source_id = %s AND tenant_id = %s
                 """,
-                (str(source_id),),
+                (str(source_id), str(tenant.tenant_id)),
             ).fetchone()
             if src_row is None:
                 raise HTTPException(status_code=404, detail=f"Source {source_id} not found")
@@ -685,7 +1081,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 SELECT physical_page_num, page_type, native_text_chars, vector_drawing_count,
                        embedded_image_area_ratio, text_column_count, orientation_angle,
                        mixed_native_image, has_table_signals, selected_tool, escalated_to_vlm,
-                       ink_coverage_ratio, extracted_bbox_coverage, confidence, status
+                       ink_coverage_ratio, extracted_bbox_coverage, confidence, status, current_run_id
                 FROM page_manifest
                 WHERE source_id = %s AND physical_page_num = %s
                 """,
@@ -694,21 +1090,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
             unit_rows = conn.execute(
                 """
-                SELECT unit_id, unit_type, heading_path, content_text,
-                       bbox_json, confidence, extractor
-                FROM extracted_units
-                WHERE source_id = %s AND physical_page_num = %s
+                SELECT eu.unit_id, eu.unit_type, eu.heading_path, eu.content_text,
+                       eu.bbox_json, eu.confidence, eu.extractor
+                FROM extracted_units eu
+                LEFT JOIN extraction_runs er ON er.run_id = eu.extraction_run_id
+                WHERE eu.source_id = %s AND eu.physical_page_num = %s
+                  AND (eu.extraction_run_id IS NULL OR er.is_current = TRUE)
                 """,
                 (str(source_id), page_num),
             ).fetchall()
 
             table_rows = conn.execute(
                 """
-                SELECT table_id, table_title, flattened_headers, rows_json, markdown_text,
-                       detected_unit, row_count, col_count, integrity_status
-                FROM structured_tables
-                WHERE source_id = %s AND physical_page_num = %s
-                ORDER BY table_id
+                SELECT st.table_id, st.table_title, st.flattened_headers, st.rows_json,
+                       st.markdown_text, st.detected_unit, st.row_count, st.col_count,
+                       st.integrity_status, st.bbox_json, st.confidence, st.extractor,
+                       st.logical_table_id
+                FROM structured_tables st
+                LEFT JOIN extraction_runs er ON er.run_id = st.extraction_run_id
+                WHERE st.source_id = %s AND st.physical_page_num = %s
+                  AND (st.extraction_run_id IS NULL OR er.is_current = TRUE)
+                ORDER BY st.table_id
                 """,
                 (str(source_id), page_num),
             ).fetchall()
@@ -754,12 +1156,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
         selected_tool = pm_row["selected_tool"] if pm_row else None
-        table_box_by_id = _resolve_cached_table_bboxes(
-            cfg.extraction_cache_dir,
-            page_num,
-            table_rows,
-            selected_tool,
-        )
+        table_box_by_id: dict[str, dict[str, Any]] = {}
+        missing_box_rows: list[dict[str, Any]] = []
+        for t in table_rows:
+            tid_str = str(t["table_id"])
+            db_norm = _normalize_bbox(t.get("bbox_json"))
+            if db_norm is not None:
+                table_box_by_id[tid_str] = db_norm
+            else:
+                missing_box_rows.append(t)
+
+        if missing_box_rows:
+            table_box_by_id.update(
+                _resolve_cached_table_bboxes(
+                    cfg.extraction_cache_dir,
+                    page_num,
+                    missing_box_rows,
+                    selected_tool,
+                )
+            )
         tables_out: list[dict[str, Any]] = []
         for t in table_rows:
             tid_str = str(t["table_id"])
@@ -775,6 +1190,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "row_count": int(t["row_count"] or 0),
                     "col_count": int(t["col_count"] or 0),
                     "integrity_status": t["integrity_status"],
+                    "confidence": t.get("confidence"),
+                    "extractor": t.get("extractor"),
+                    "logical_table_id": str(t["logical_table_id"]) if t.get("logical_table_id") else None,
+                    "bbox_json": t.get("bbox_json"),
                     "norm_box": norm_box,
                 }
             )
@@ -823,6 +1242,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         )
 
+        pm_out = dict(pm_row) if pm_row else None
+        if pm_out is not None and pm_out.get("current_run_id") is not None:
+            pm_out["current_run_id"] = str(pm_out["current_run_id"])
+
         return {
             "source": {
                 "source_id": str(src_row["source_id"]),
@@ -832,10 +1255,147 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "sha256": src_row["sha256"],
                 "status": src_row["status"],
             },
-            "page_manifest": dict(pm_row) if pm_row else None,
+            "page_manifest": pm_out,
             "extracted_units": units_out,
             "structured_tables": tables_out,
             "stored_chunks": chunks_out,
+        }
+
+    @application.get("/api/v1/sources/{source_id}/pages/{page_num}/versions")
+    def api_source_page_versions(request: Request, source_id: UUID, page_num: int) -> dict[str, Any]:
+        if page_num < 1:
+            raise HTTPException(status_code=400, detail="page_num must be >= 1")
+        tenant = _req_tenant(request)
+        with pooled_connection(cfg) as conn:
+            src_row = conn.execute(
+                "SELECT source_id, physical_page_count FROM sources WHERE source_id = %s AND tenant_id = %s",
+                (str(source_id), str(tenant.tenant_id)),
+            ).fetchone()
+            if src_row is None:
+                raise HTTPException(status_code=404, detail=f"Source {source_id} not found")
+            versions = list_page_extraction_runs(conn, source_id, page_num)
+            findings = conn.execute(
+                """
+                SELECT finding_id, run_id, finding_code, severity, message, details_json, resolved, created_at
+                FROM validation_findings
+                WHERE source_id = %s AND physical_page_num = %s
+                ORDER BY created_at DESC
+                """,
+                (str(source_id), page_num),
+            ).fetchall()
+        return {
+            "source_id": str(source_id),
+            "physical_page_num": page_num,
+            "versions": versions,
+            "validation_findings": [
+                {
+                    "finding_id": str(f["finding_id"]),
+                    "run_id": str(f["run_id"]) if f.get("run_id") else None,
+                    "finding_code": f["finding_code"],
+                    "severity": f["severity"],
+                    "message": f["message"],
+                    "details_json": f["details_json"],
+                    "resolved": bool(f["resolved"]),
+                    "created_at": f["created_at"].isoformat() if f.get("created_at") else None,
+                }
+                for f in findings
+            ],
+        }
+
+    @application.post("/api/v1/sources/{source_id}/pages/{page_num}/rollback")
+    def api_source_page_rollback(
+        request: Request,
+        source_id: UUID,
+        page_num: int,
+        req: RollbackExtractionRequest,
+    ) -> dict[str, Any]:
+        if page_num < 1:
+            raise HTTPException(status_code=400, detail="page_num must be >= 1")
+        tenant = _req_tenant(request)
+        with pooled_connection(cfg) as conn:
+            if conn.execute(
+                "SELECT 1 FROM sources WHERE source_id = %s AND tenant_id = %s",
+                (str(source_id), str(tenant.tenant_id)),
+            ).fetchone() is None:
+                raise HTTPException(status_code=404, detail=f"Source {source_id} not found")
+            tel = TelemetryLogger(conn=conn)
+            try:
+                result = rollback_page_extraction_run(
+                    conn,
+                    source_id,
+                    page_num,
+                    req.run_id,
+                    settings=cfg,
+                    telemetry=tel,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            record_audit_log(
+                conn,
+                tenant_id=tenant.tenant_id,
+                actor=tenant.actor,
+                action="extraction_rollback",
+                resource_type="page_manifest",
+                resource_id=f"{source_id}:{page_num}",
+                status_code=200,
+                details={"restored_run_id": str(req.run_id), "version_num": result.get("version_num")},
+            )
+            conn.commit()
+        return result
+
+    @application.get("/api/v1/audit-logs")
+    def api_v1_audit_logs(request: Request, limit: int = 50) -> dict[str, Any]:
+        tenant = _req_tenant(request)
+        bounded_limit = max(1, min(200, int(limit)))
+        with pooled_connection(cfg) as conn:
+            rows = conn.execute(
+                """
+                SELECT audit_id, tenant_id, request_id, actor, action,
+                       resource_type, resource_id, status_code, details_json, created_at
+                FROM audit_logs
+                WHERE tenant_id = %s
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                (str(tenant.tenant_id), bounded_limit),
+            ).fetchall()
+        return {
+            "tenant_id": str(tenant.tenant_id),
+            "logs": [
+                {
+                    "audit_id": str(r["audit_id"]),
+                    "tenant_id": str(r["tenant_id"]),
+                    "request_id": r["request_id"],
+                    "actor": r["actor"],
+                    "action": r["action"],
+                    "resource_type": r["resource_type"],
+                    "resource_id": r["resource_id"],
+                    "status_code": int(r["status_code"]),
+                    "details": r["details_json"] or {},
+                    "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+                }
+                for r in rows
+            ],
+        }
+
+    @application.get("/api/v1/sources/{source_id}/logical-tables")
+    def api_source_logical_tables(request: Request, source_id: UUID) -> dict[str, Any]:
+        tenant = _req_tenant(request)
+        with pooled_connection(cfg) as conn:
+            src_row = conn.execute(
+                "SELECT source_id, attachment_filename FROM sources WHERE source_id = %s AND tenant_id = %s",
+                (str(source_id), str(tenant.tenant_id)),
+            ).fetchone()
+            if src_row is None:
+                raise HTTPException(status_code=404, detail=f"Source {source_id} not found")
+            logical = list_source_logical_tables(conn, source_id)
+        return {
+            "source_id": str(source_id),
+            "attachment_filename": src_row["attachment_filename"],
+            "count": len(logical),
+            "multi_page_count": sum(1 for item in logical if item["segment_count"] > 1),
+            "needs_review_count": sum(1 for item in logical if item["stitch_status"] == "needs_review"),
+            "logical_tables": logical,
         }
 
     return application
