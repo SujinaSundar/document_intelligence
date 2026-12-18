@@ -68,15 +68,32 @@ class Settings(BaseSettings):
     # AI providers
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
+    # page reading can need a different model than QA; empty means gemini_model
+    gemini_vision_model: str = ""
+    # model for the answer step's retry after the first call fails (a separate capacity pool); empty = same model
+    gemini_qa_fallback_model: str = ""
+    qa_retry_delay_seconds: float = 3.0
+    # QA synthesis context budget for Gemini (its context window is far larger; 16k keeps cross-referenced tables of
+    # multi-part questions); Ollama's is ollama_num_ctx - ollama_num_predict (its context also holds the output)
+    gemini_qa_prompt_max_tokens: int = Field(default=16000, ge=2000, le=200000)
     azure_doc_intel_endpoint: str = ""
     azure_doc_intel_key: str = ""
     ollama_base_url: str = "http://localhost:11434"
     ollama_vision_model: str = "qwen2.5vl:7b"
+    # Ollama's default context (a few thousand tokens) is shared by the page image, prompt and output, so dense
+    # pages came back as JSON cut off mid-string; raise the context and cap the output explicitly.
+    ollama_num_ctx: int = Field(default=16384, ge=2048, le=131072)
+    ollama_num_predict: int = Field(default=4096, ge=256, le=65536)
+    # Comma-separated Ollama vision models tried in order when OLLAMA_VISION_MODEL fails on a page
+    ollama_vision_fallback_models: str = ""
 
     # Local embeddings & reranker
     embedding_model: str = "BAAI/bge-base-en-v1.5"
     embedding_dim: int = 768
     reranker_model: str = "BAAI/bge-reranker-base"
+    # Optional command starting the remote GPU OCR worker (gpu_run/gpu_infer_server.py, e.g. via ssh);
+    # empty = RapidOCR runs on the local CPU
+    gpu_infer_cmd: str = ""
 
     # Profiling & extraction thresholds
     native_text_min_chars: int = Field(default=50, ge=0)

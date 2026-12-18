@@ -456,6 +456,7 @@ def test_extractor_specific_cache_keys_and_completeness_recheck(tmp_path: Path) 
             local_only=False,
             gemini_api_key="fake-key",
             gemini_model=model,
+            gemini_vision_model="",
             render_dpi=dpi,
             confidence_escalation_threshold=conf_thresh,
             use_docling_pipeline=use_docling,
@@ -1557,3 +1558,557 @@ def test_reconcile_colored_matrix_tables_recovers_gantt_spans(monkeypatch: pytes
     assert reconciled_b2.tables[1].rows_json[1] == ["136 - Provision", "FVtPL liability", "2025-2026"]
 
 
+
+
+def test_ollama_vision_request_sets_context_and_output_limits(tmp_path: Path) -> None:
+    """Dense pages were cut off mid-JSON under Ollama's default context; the request must carry explicit limits."""
+    sent: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.update(json.loads(request.content))
+        content = json.dumps({"page_type": "text", "units": [{"unit_type": "text", "content_text": "Hello"}]})
+        return httpx.Response(200, json={"message": {"content": content}, "done_reason": "stop"})
+
+    settings = Settings(local_only=True, data_dir=tmp_path, ollama_num_ctx=12000, ollama_num_predict=3000)
+    ext = VisionLLMExtractor(settings=settings, http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), "white").save(buf, format="PNG")
+    try:
+        ext.extract_page_png(buf.getvalue(), physical_page_num=1, img_width=64, img_height=64)
+    except Exception:
+        pass  # only the outgoing request matters here
+    assert sent["options"] == {"temperature": 0.0, "num_ctx": 12000, "num_predict": 3000}
+
+
+def _ollama_png_height(request: httpx.Request) -> tuple[dict, int]:
+    import base64
+
+    import cv2
+    import numpy as np
+
+    body = json.loads(request.content)
+    raw = base64.b64decode(body["messages"][0]["images"][0])
+    return body, cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR).shape[0]
+
+
+def test_ollama_dense_page_cut_off_is_split_into_strips(tmp_path: Path) -> None:
+    """Output cut off on the full page -> retry (same limits, compact hint) -> split at a blank row -> merged, bboxes remapped."""
+    calls: list[tuple[int, int]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body, h = _ollama_png_height(request)
+        calls.append((h, body["options"]["num_ctx"]))
+        if h > 300:  # "dense" full page: model hits the length limit mid-JSON
+            return httpx.Response(200, json={"message": {"content": '{"units": [{"content_text": "Tot'}, "done_reason": "length"})
+        content = json.dumps({"units": [{"content_text": f"strip h={h}", "bbox_norm": [0.0, 0.0, 1.0, 1.0]}]})
+        return httpx.Response(200, json={"message": {"content": content}, "done_reason": "stop"})
+
+    img = Image.new("RGB", (100, 400), "white")
+    draw = ImageDraw.Draw(img)
+    for y in list(range(10, 150, 12)) + list(range(250, 390, 12)):  # text lines, blank band 150..250
+        draw.rectangle([5, y, 95, y + 6], fill="black")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+
+    settings = Settings(local_only=True, data_dir=tmp_path, ollama_num_ctx=4000, ollama_num_predict=1000)
+    ext = VisionLLMExtractor(settings=settings, http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    res = ext.extract_page_png(buf.getvalue(), physical_page_num=7, img_width=100, img_height=400)
+
+    assert calls[:2] == [(400, 4000), (400, 4000)]  # retry stays within the configured ceiling
+    assert len(calls) == 4 and all(h < 300 for h, _ in calls[2:])
+    assert res.extractor.endswith("_split") and len(res.units) == 2
+    cut = res.raw_metadata["split_rows"][0]
+    assert 150 <= cut <= 250  # split inside the blank band, not through a text line
+    top, bottom = (u.bbox_json for u in res.units)
+    assert (top.y0, top.y1) == (0.0, float(cut)) and (bottom.y0, bottom.y1) == (float(cut), 400.0)
+    assert top.coord_space == "image_px" and bottom.height == 400.0
+
+
+def test_ollama_falls_back_to_next_model(tmp_path: Path) -> None:
+    """A model that errors on a page is replaced by the next OLLAMA_VISION_FALLBACK_MODELS entry."""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body, _ = _ollama_png_height(request)
+        seen.append(body["model"])
+        if body["model"] == "primary-vl":
+            return httpx.Response(500, text="model crashed")
+        content = json.dumps({"units": [{"content_text": "Total 42"}]})
+        return httpx.Response(200, json={"message": {"content": content}, "done_reason": "stop"})
+
+    settings = Settings(
+        local_only=True, data_dir=tmp_path, ollama_vision_model="primary-vl",
+        ollama_vision_fallback_models="primary-vl, backup-vl",
+    )
+    ext = VisionLLMExtractor(settings=settings, http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), "white").save(buf, format="PNG")
+    res = ext.extract_page_png(buf.getvalue(), physical_page_num=1, img_width=64, img_height=64)
+
+    assert seen == ["primary-vl", "primary-vl", "backup-vl"]
+    assert "backup-vl" in res.extractor_version and res.units[0].content_text == "Total 42"
+
+
+def test_rapidocr_keeps_word_spaces_on_300dpi_pages() -> None:
+    """RapidOCR shrinks pages to max_side_len (default 2000 px) before cropping lines; at 300 dpi that blurs the
+    word gaps and lines come back as 'workedinclosecoordinationwith'. The app's OCR must run at full resolution."""
+    import numpy as np
+
+    from src.extraction.extractors import docling_ext
+
+    docling_ext._OCR_THREAD_LOCAL.__dict__.pop("instance", None)
+    ocr = docling_ext._get_rapidocr()
+    lines = ["worked in close coordination with", "conditions, we have continued to deliver"]
+    font = ImageFont.truetype("arial.ttf", 30)
+    img = Image.new("RGB", (2550, 3300), "white")  # US letter at 300 dpi
+    draw = ImageDraw.Draw(img)
+    for i, text in enumerate(lines * 3):
+        draw.text((330 + (i % 2) * 980, 300 + 52 * i), text, fill="black", font=font)
+    res, _ = ocr(np.asarray(img))
+    texts = [r[1].strip() for r in res]
+    assert len(texts) == 6
+    assert all(t in lines for t in texts), texts
+
+
+def test_gemini_vision_boxes_use_gemini_native_order(tmp_path: Path) -> None:
+    """Gemini is trained on [ymin, xmin, ymax, xmax] (0..1000) and drifted into it mid-page when asked for
+    [x0,y0,x1,y1] (Financial.pdf p200: every box after the 3rd sat at y0=130, the left margin). Ask for the
+    native order and convert, so stored boxes are always x-first."""
+    sent: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent["prompt"] = json.loads(request.content)["contents"][0]["parts"][0]["text"]
+        page = {"units": [{"unit_type": "heading", "content_text": "Credit risk - Pool Re", "bbox_norm": [500, 130, 515, 330]}],
+                "tables": [{"table_title": None, "flattened_headers": ["In m", "2025"], "rows": [["Cash", "42"]],
+                            "detected_unit": None, "bbox_norm": [600, 120, 700, 880]}], "confidence": 0.95}
+        return httpx.Response(200, json={"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(page)}]}}],
+                                         "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 10}})
+
+    settings = Settings(local_only=False, gemini_api_key="fake-key", data_dir=tmp_path, extraction_cache_dir=tmp_path / "cache")
+    ext = VisionLLMExtractor(settings=settings, http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    buf = io.BytesIO()
+    Image.new("RGB", (100, 100), "white").save(buf, format="PNG")
+    res = ext.extract_page_png(buf.getvalue(), physical_page_num=200, img_width=100, img_height=100)
+
+    assert "[ymin,xmin,ymax,xmax]" in sent["prompt"] and "[x0,y0,x1,y1]" not in sent["prompt"]
+    head, table = res.units[0].bbox_json, res.tables[0].bbox_json
+    assert (head.x0, head.y0, head.x1, head.y1) == (130.0, 500.0, 330.0, 515.0)
+    assert (table.x0, table.y0, table.x1, table.y1) == (120.0, 600.0, 880.0, 700.0)
+    ollama_fp = VisionLLMExtractor(settings=Settings(local_only=True, data_dir=tmp_path)).cache_fingerprint()
+    assert ext.cache_fingerprint() != ollama_fp  # old x-first Gemini cache entries must not be reused
+
+
+def _page_canvas() -> "np.ndarray":
+    import numpy as np
+
+    return np.full((1100, 850), 255, np.uint8)
+
+
+def test_box_diagram_detected_only_for_separated_boxes_joined_by_lines() -> None:
+    import cv2
+
+    from src.extraction.completeness import detect_box_diagram
+
+    # org chart: a root box, two children, two grandchildren, joined by elbow connectors; one box filled
+    diagram = _page_canvas()
+    boxes = [(325, 150, 525, 210), (150, 300, 350, 360), (500, 300, 700, 360), (80, 450, 260, 510), (280, 450, 460, 510)]
+    for i, (x0, y0, x1, y1) in enumerate(boxes):
+        cv2.rectangle(diagram, (x0, y0), (x1, y1), 0, -1 if i == 2 else 3)
+    for (px, py), kids in {(425, 210): [(250, 300), (600, 300)], (250, 360): [(170, 450), (370, 450)]}.items():
+        mid = py + 40
+        cv2.line(diagram, (px, py), (px, mid), 0, 2)
+        for kx, ky in kids:
+            cv2.line(diagram, (px, mid), (kx, mid), 0, 2)
+            cv2.line(diagram, (kx, mid), (kx, ky), 0, 2)
+    assert detect_box_diagram(diagram)
+
+    # ruled table: adjacent cells sharing borders is not a diagram
+    table = _page_canvas()
+    for r in range(8):
+        for c in range(4):
+            cv2.rectangle(table, (100 + c * 160, 200 + r * 60), (260 + c * 160, 260 + r * 60), 0, 2)
+    assert not detect_box_diagram(table)
+
+    # the same boxes without connecting lines is not a diagram
+    loose = _page_canvas()
+    for x0, y0, x1, y1 in boxes:
+        cv2.rectangle(loose, (x0, y0), (x1, y1), 0, 3)
+    assert not detect_box_diagram(loose)
+
+    # scale independent: a 300-DPI-sized render of the diagram is still detected
+    assert detect_box_diagram(cv2.resize(diagram, (2550, 3300), interpolation=cv2.INTER_NEAREST))
+
+
+def _period_page(table_headers: list[str], figure_text: str):
+    from src.extraction.extractors.base import ExtractedTable, ExtractedUnit
+
+    units = [
+        ExtractedUnit(unit_type="figure", content_text=figure_text, extractor="vision_llm"),
+        ExtractedUnit(unit_type="text", content_text="HM Treasury Annual Report & Accounts 2024–25", extractor="vision_llm"),
+    ]
+    rows = [["Core"] + ["1,000"] * (len(table_headers) - 1)]
+    tables = [
+        ExtractedTable(
+            table_title="SOPS4.1 Income", flattened_headers=table_headers, rows_json=rows,
+            row_count=1, col_count=len(table_headers), extractor="vision_llm",
+        )
+    ]
+    return units, tables
+
+
+def test_page_period_labels_applied_only_when_page_prints_one_other_period() -> None:
+    from src.extraction.extractors.base import ExtractedUnit
+    from src.extraction.extractors.vision_llm import apply_page_period_labels
+
+    figure = "Figure 14\n- HM Treasury -> £354m (£252m 2023-24)"
+    headers = ["Item", "Note", "Outturn", "Estimate", "Prior Year 2023-24"]
+    src = "HM Treasury Annual Report & Accounts 2024–25"
+
+    units, tables = _period_page(headers, figure)
+    tables[0].rows_json = [["Core", "4", "1,000", "900", "800"]]
+    apply_page_period_labels(units, tables)
+    t = tables[0]
+    assert t.flattened_headers == [
+        "Item", "Note", "Outturn [2024–25, period from page]", "Estimate [2024–25, period from page]",
+        "Prior Year 2023-24",
+    ]
+    assert f"Period source: {src}" in (t.table_title or "")
+    assert "Outturn [2024–25, period from page]" in t.markdown_text
+    fig_lines = units[0].content_text.splitlines()
+    assert fig_lines[0] == "Figure 14"
+    assert fig_lines[1] == f"Values without a period are for 2024–25 [period from page: {src}]"
+
+    # refused: the page prints two candidate periods, or none besides the comparative
+    units, tables = _period_page(headers, figure)
+    units.append(ExtractedUnit(unit_type="text", content_text="Spending plans for 2025-26", extractor="vision_llm"))
+    apply_page_period_labels(units, tables)
+    assert tables[0].flattened_headers == headers and units[0].content_text == figure
+    units, tables = _period_page(headers, figure)
+    units[1].content_text = "HM Treasury Annual Report & Accounts"
+    apply_page_period_labels(units, tables)
+    assert tables[0].flattened_headers == headers and units[0].content_text == figure
+
+    # nothing to label: no comparative period at all
+    units, tables = _period_page(["Item", "A", "B", "C"], "Figure 1\n- A: £5m")
+    apply_page_period_labels(units, tables)
+    assert tables[0].flattened_headers == ["Item", "A", "B", "C"] and units[0].content_text == "Figure 1\n- A: £5m"
+
+
+def test_figure_period_line_repeats_in_every_split_figure_chunk() -> None:
+    from src.indexing.chunker import split_figure_text
+
+    text = "Figure 14\nValues without a period are for 2024-25 [period from page: Report 2024–25]\n" + "\n".join(
+        f"- Regulator {i} -> HM Treasury £{i}m (£{i}m 2023-24)" for i in range(120)
+    )
+    pieces = split_figure_text(text, max_tokens=420, overlap_tokens=20, prefix="[Figure]\n", model_name="BAAI/bge-base-en-v1.5")
+    assert len(pieces) >= 2
+    assert all("Values without a period are for 2024-25" in p for p in pieces)
+
+
+def test_chart_tables_with_estimated_values_get_a_title_note() -> None:
+    from src.extraction.extractors.base import ExtractedTable
+    from src.extraction.extractors.vision_llm import apply_chart_estimate_notes
+
+    def chart(rows: list[list[str]]) -> ExtractedTable:
+        return ExtractedTable(table_title="Figure 1: History of balance sheet £m", flattened_headers=["x_axis", "series_name", "value"],
+                              rows_json=rows, row_count=len(rows), col_count=3, extractor="vision_llm")
+
+    read_off_scale = chart([["2023-24", "Assets", "~25000"], ["2024-25", "Assets", "~ 25,000"]])
+    printed = chart([["2023-24", "Assets", "30.2"], ["2024-25", "Assets", "28.9"]])
+    apply_chart_estimate_notes([read_off_scale, printed])
+    assert read_off_scale.table_title.endswith("(values marked ~ are read off the chart's scale, not printed)")
+    assert printed.table_title == "Figure 1: History of balance sheet £m"
+
+
+def test_table_text_loss_counts_ocr_text_inside_a_table_box_missing_from_its_cells() -> None:
+    from src.extraction.extractors.base import BBox, ExtractedTable
+    from src.extraction.extractors.docling_ext import table_text_loss
+
+    box = BBox(x0=100, y0=100, x1=1000, y1=600, coord_space="image_px", width=2000, height=3000)
+    table = ExtractedTable(table_title=None, flattened_headers=["Detail", "Performance"],
+                           rows_json=[["Scrutiny by Public", "HM Treasury replied to 6,373 enquiries"]],
+                           row_count=1, col_count=2, extractor="docling_table")
+    ocr = [
+        (110, 110, 300, 130, "Detail", 0.99),
+        (110, 150, 300, 170, "Scrutiny by Public", 0.99),
+        (110, 190, 400, 210, "Treasury ministers and officials are committed", 0.99),  # in the box, in no cell
+        (500, 150, 990, 170, "HM Treasury replied to 6,373 enquiries", 0.99),
+        (110, 900, 500, 920, "Body text below the table", 0.99),  # outside the box: ignored
+    ]
+    loss = table_text_loss([table], [box], ocr)
+    assert 0.35 < loss < 0.45
+    assert table_text_loss([table], [box], ocr[:2] + ocr[3:]) == 0.0
+
+
+def test_table_whose_first_column_is_a_chart_axis_scale_is_an_anomaly() -> None:
+    from src.extraction.completeness import detect_table_or_chart_anomalies
+    from src.extraction.extractors.base import ExtractedTable
+
+    def tbl(headers: list[str], first_col: list[str]) -> ExtractedTable:
+        rows = [[v, "x"] for v in first_col]
+        return ExtractedTable(table_title=None, flattened_headers=headers, rows_json=rows, row_count=len(rows),
+                              col_count=2, extractor="docling_table")
+
+    # OCR of a line chart: y-axis ticks down the first column, "0" tick dropped / a minus sign lost
+    fig7 = tbl(["140", "132"], ["120", "100", "80", "60", "40", "20", "-20", ""])
+    fig8 = tbl(["8", ""], ["6", "4", "2", "O", "2", "-4", "-6", "-8", "-10", ""])
+    years = tbl(["Year", "Value"], ["2020", "2021", "2022", "2023", "2024"])
+    notes = tbl(["Note", "Amount"], ["1", "2", "3", "4", "5"])  # row numbers step +1: not an axis
+    money = tbl(["Item", "£m"], ["1,200", "35", "(48)", "410", "7"])
+    assert any("chart_axis_table" in a for a in detect_table_or_chart_anomalies([fig7], []))
+    assert any("chart_axis_table" in a for a in detect_table_or_chart_anomalies([fig8], []))
+    for t in (years, notes, money):
+        assert not any("chart_axis_table" in a for a in detect_table_or_chart_anomalies([t], []))
+
+
+def test_ocr_digit_letter_misreads_are_found_in_units_and_table_cells() -> None:
+    from src.extraction.completeness import find_ocr_misreads
+    from src.extraction.extractors.base import ExtractedTable
+
+    def unit(text: str) -> ExtractedUnit:
+        return ExtractedUnit(unit_type="text", content_text=text, confidence=0.99, extractor="docling_table")
+
+    misread = [unit("scheduled to be c0mpleted in 2025-26"), unit("net zero by 2o5o and the l0-Year Strategy"),
+               unit("Year to the 3l March 2025")]
+    table = ExtractedTable(table_title=None, flattened_headers=["Item", "Note"], rows_json=[["Pool Re income", "5o%"]],
+                           row_count=1, col_count=2, extractor="docling_table")
+    clean = [unit("Year to the 31 March 2025, HC 1244, SW1W 9SP, Article 143, 10-Year Strategy, 50%"),
+             unit("See https://assets.net/nc7h1cs4q6ic/2p6wlkGW and ca805eb25a23a08e0a"),
+             unit("Integrity, Open, IFRS 9, Level 1 and Level 2, CO2 emissions, B2B")]
+    assert find_ocr_misreads(misread, []) == ["c0m", "2o5o", "l0", "3l"]
+    assert find_ocr_misreads([], [table]) == ["5o"]
+    assert find_ocr_misreads(clean, []) == []
+
+
+def test_ocr_misreads_send_an_ocr_page_to_escalation_but_not_a_vision_page() -> None:
+    img = Image.new("RGB", (400, 400), "white")
+    ImageDraw.Draw(img).rectangle([40, 40, 360, 60], fill="black")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    box = BBox(x0=40, y0=40, x1=360, y1=60, coord_space="image_px", width=400, height=400)
+
+    def page(extractor: str) -> PageExtractionResult:
+        u = ExtractedUnit(unit_type="text", content_text="Delivery of Spending Review 2o25, with investment in adaptation",
+                          bbox_json=box, confidence=0.99, extractor=extractor)
+        return PageExtractionResult(physical_page_num=1, extractor=extractor, extractor_version="t", units=[u],
+                                    mean_confidence=0.99)
+
+    rep = evaluate_page_completeness(page("docling_table"), buf.getvalue())
+    assert rep.needs_escalation and "ocr_misreads:1" in rep.reasons
+    assert not any(r.startswith("ocr_misreads") for r in evaluate_page_completeness(page("vision_llm"), buf.getvalue()).reasons)
+
+
+def test_ocr_misread_text_fix_corrects_numbers_and_words_but_leaves_codes() -> None:
+    from src.extraction.completeness import fix_ocr_misreads
+
+    fixed = {
+        "Year to the 3l March 2025": "Year to the 31 March 2025",
+        "net zero by 2o5o": "net zero by 2050",
+        "the cross-cutting l0-Year Infrastructure Strategy": "the cross-cutting 10-Year Infrastructure Strategy",
+        "Accounts Act 2ooo.": "Accounts Act 2000.",
+        "Under Article l43, see page ll8.": "Under Article 143, see page 118.",
+        "a 5o% increase in 2O24": "a 50% increase in 2024",
+        "scheduled to be c0mpleted": "scheduled to be completed",
+        "liability to rep0rt; Direct0r": "liability to report; Director",
+    }
+    for raw, want in fixed.items():
+        assert fix_ocr_misreads(raw) == want
+    untouched = [
+        "HC 1244, SW1W 9SP, CO2, B2B, IFRS 9, Level 1, ISA 500, Il", "https://x.net/nc7h1cs4q6ic/2p6wlkGW",
+        "ref ca805eb25a23a08e0a", "email foo1bar@x.org", "Integrity and Open", "Q1 2025, Q4", "2i Anglian",
+    ]
+    for raw in untouched:
+        assert fix_ocr_misreads(raw) == raw
+
+
+def test_router_fixes_ocr_misreads_before_the_completeness_check() -> None:
+    from src.extraction.completeness import find_ocr_misreads
+    from src.extraction.extractors.base import ExtractedTable
+    from src.extraction.router import fix_result_ocr_misreads
+
+    u = ExtractedUnit(unit_type="text", content_text="Delivery of Spending Review 2o25 by 3l March", confidence=0.99,
+                      extractor="docling_table")
+    t = ExtractedTable(table_title="Movements in 2O24", flattened_headers=["Item", "2o25"], rows_json=[["Share", "5o%"]],
+                       markdown_text="| Item | 2o25 |\n| --- | --- |\n| Share | 5o% |", row_count=1, col_count=2,
+                       extractor="docling_table")
+    res = PageExtractionResult(physical_page_num=1, extractor="docling_table", extractor_version="t", units=[u], tables=[t])
+    out = fix_result_ocr_misreads(res)
+    assert out.units[0].content_text == "Delivery of Spending Review 2025 by 31 March"
+    assert out.tables[0].table_title == "Movements in 2024" and out.tables[0].flattened_headers == ["Item", "2025"]
+    assert out.tables[0].rows_json == [["Share", "50%"]] and "5o%" not in out.tables[0].markdown_text
+    assert out.raw_metadata["ocr_misreads_fixed"] == 5 and find_ocr_misreads(out.units, out.tables) == []
+    assert res.units[0].content_text.endswith("3l March")  # cached result is not mutated
+
+
+def test_ocr_lines_fill_areas_a_vision_read_left_out() -> None:
+    from src.extraction.extractors.base import ExtractedTable
+    from src.extraction.router import fill_vision_gaps_from_ocr
+
+    def box(x0: int, y0: int, x1: int, y1: int) -> BBox:
+        return BBox(x0=x0, y0=y0, x1=x1, y1=y1, coord_space="image_px", width=1000, height=1000)
+
+    def unit(text: str, b: BBox, ex: str, utype: str = "text", conf: float = 0.9) -> ExtractedUnit:
+        return ExtractedUnit(unit_type=utype, content_text=text, bbox_json=b, confidence=conf, extractor=ex)
+
+    chart = ExtractedTable(table_title="Aged bands 5 year trend", flattened_headers=["x_axis", "series_name", "value"],
+                           rows_json=[["31-Mar-21", "Under 30", "49.4%"]], row_count=1, col_count=3,
+                           bbox_json=box(500, 100, 950, 450), extractor="vision_llm")
+    vlm = PageExtractionResult(physical_page_num=1, extractor="vision_llm", extractor_version="g", tables=[chart],
+                               units=[unit("Age Bands", box(50, 50, 400, 80), "vision_llm", "heading")])
+    ocr = PageExtractionResult(physical_page_num=1, extractor="docling_table", extractor_version="d", units=[
+        unit("Age Bands", box(52, 50, 398, 80), "docling_table"),       # covered by the vision heading
+        unit("49.4%", box(600, 300, 660, 320), "docling_table"),        # inside the vision chart table
+        unit("Under 30, 37%", box(100, 600, 300, 620), "docling_table"),  # left out by the vision read
+        unit("30-39, 39%", box(100, 700, 300, 720), "docling_table"),
+        unit("[figure]", box(100, 800, 300, 900), "docling_table", "figure"),  # placeholders are not text
+        unit("age bands", box(600, 900, 900, 920), "docling_table"),     # vision has it, its box is just off
+        unit("buibeuew pue shaplouayeis", box(100, 950, 400, 970), "docling_table", conf=0.52),  # upside-down OCR
+    ])
+    out = fill_vision_gaps_from_ocr(vlm, ocr, 1000, 1000)
+    added = [u.content_text for u in out.units if u.extractor == "docling_table"]
+    assert added == ["Under 30, 37%", "30-39, 39%"]
+    assert out.raw_metadata["ocr_gap_fill_units"] == 2 and out.tables == vlm.tables
+    assert len(vlm.units) == 1  # the cached vision result is not changed
+
+
+def test_vision_boxes_written_the_other_way_round_are_turned_to_match_ocr() -> None:
+    """Within one Gemini reply some boxes can be x-first and others y-first: each box is checked on its own against
+    the OCR lines carrying its words, and turned only when those lines sit clearly inside the turned box."""
+    from src.extraction.extractors.base import ExtractedTable
+    from src.extraction.router import align_vision_boxes_to_ocr
+
+    def box(x0: float, y0: float, x1: float, y1: float) -> BBox:
+        return BBox(x0=x0, y0=y0, x1=x1, y1=y1, coord_space="norm_1000", width=2550, height=3300)
+
+    def unit(text: str, b: BBox | None, ex: str) -> ExtractedUnit:
+        return ExtractedUnit(unit_type="text", content_text=text, bbox_json=b, confidence=0.95, extractor=ex)
+
+    # true layout: payables table across the top (x 80-930, y 50-500), a note box bottom right
+    table = ExtractedTable(table_title="Trade and other payables", flattened_headers=["In £m", "2024-25"],
+                           rows_json=[["Trade payables", "7"], ["Accrued expenditure", "67"], ["Total", "74"]],
+                           row_count=3, col_count=2, bbox_json=box(50, 80, 500, 930), extractor="vision_llm")  # x/y swapped
+    note_turned = unit("Other payables contains £133m Pool Re investment creditors", box(600, 550, 640, 930), "vision_llm")
+    heading_ok = unit("9. Trade and other payables", box(550, 20, 900, 45), "vision_llm")
+    no_ocr = unit("A line OCR could not read", box(100, 900, 400, 920), "vision_llm")
+    vlm = PageExtractionResult(physical_page_num=1, extractor="vision_llm", extractor_version="g", tables=[table],
+                               units=[note_turned, heading_ok, no_ocr])
+    ocr = PageExtractionResult(physical_page_num=1, extractor="docling_table", extractor_version="d", units=[
+        unit("Trade payables 7", box(90, 100, 900, 120), "docling_table"),
+        unit("Accrued expenditure 67", box(90, 130, 900, 150), "docling_table"),
+        unit("Other payables contains £133m Pool Re", box(560, 605, 920, 620), "docling_table"),
+        unit("investment creditors", box(560, 622, 800, 636), "docling_table"),
+        unit("9. Trade and other payables", box(552, 22, 898, 44), "docling_table"),
+    ])
+    out = align_vision_boxes_to_ocr(vlm, ocr, 2550, 3300)
+    t = out.tables[0].bbox_json
+    assert (t.x0, t.y0, t.x1, t.y1) == (80, 50, 930, 500)
+    n = out.units[0].bbox_json
+    assert (n.x0, n.y0, n.x1, n.y1) == (550, 600, 930, 640)
+    assert out.units[1].bbox_json == heading_ok.bbox_json  # already right
+    assert out.units[2].bbox_json == no_ocr.bbox_json  # no OCR evidence: left as it is
+    assert out.raw_metadata["boxes_turned_to_match_ocr"] == 2
+    assert vlm.tables[0].bbox_json.x0 == 50  # the cached vision result is not changed
+    # image_px boxes on a non-square page turn within the page's own scale
+    from src.extraction.router import _transposed_box
+    px = _transposed_box(BBox(x0=255, y0=660, x1=510, y1=990, coord_space="image_px", width=2550, height=3300))
+    assert (px.x0, px.y0, px.x1, px.y1) == (510, 330, 765, 660)
+
+
+def test_estimated_series_copying_another_series_is_dropped() -> None:
+    from src.extraction.extractors.base import ExtractedTable
+    from src.extraction.extractors.vision_llm import drop_copied_estimate_series
+
+    def chart(rows: list[list[str]]) -> ExtractedTable:
+        return ExtractedTable(table_title="LSEB trend", flattened_headers=["x_axis", "series_name", "value"],
+                              rows_json=rows, row_count=len(rows), col_count=3, extractor="vision_llm")
+
+    hmt = [["31-Mar-21", "HMT", "13.6%"], ["31-Mar-22", "HMT", "16.6%"]]
+    copied = chart(hmt + [["31-Mar-21", "SCS Only", "~13.6%"], ["31-Mar-22", "SCS Only", "~16.6%"]])
+    real = chart(hmt + [["31-Mar-21", "SCS Only", "~12%"], ["31-Mar-22", "SCS Only", "~16.6%"]])
+    drop_copied_estimate_series([copied, real])
+    assert copied.rows_json == hmt and copied.row_count == 2 and "SCS Only" not in (copied.markdown_text or "")
+    assert real.row_count == 4
+
+
+def test_vision_uses_its_own_gemini_model_when_set() -> None:
+    from src.extraction.extractors.vision_llm import VisionLLMExtractor
+
+    base = {"gemini_api_key": "k", "gemini_model": "qa-model", "local_only": False}
+    assert VisionLLMExtractor(settings=Settings(**base, gemini_vision_model=""))._active_provider_and_model()[2] == "qa-model"
+    own = Settings(**base, gemini_vision_model="vision-model")
+    assert VisionLLMExtractor(settings=own)._active_provider_and_model()[2] == "vision-model"
+
+
+def test_gemini_reply_box_order_is_detected_from_text_line_shapes() -> None:
+    from src.extraction.extractors.vision_llm import reply_boxes_are_y_first
+
+    lines = ["Lower socio-economic background", "HMT and SCS as at 31 March 2025:", "Aged bands 5 year trend:",
+             "LSEB employees HMT and SCS trend:"]
+    y_first = {"units": [{"content_text": t, "bbox_norm": [100 + 60 * i, 50, 120 + 60 * i, 450]} for i, t in enumerate(lines)]}
+    x_first = {"units": [{"content_text": t, "bbox_norm": [50, 100 + 60 * i, 450, 120 + 60 * i]} for i, t in enumerate(lines)]}
+    assert reply_boxes_are_y_first(y_first) is True
+    assert reply_boxes_are_y_first(x_first) is False
+    assert reply_boxes_are_y_first({"units": [{"content_text": "15.1%", "bbox_norm": [0, 0, 500, 10]}]}) is True
+
+
+def test_table_total_check_flags_cells_rows_dont_add_up_to_and_allows_statement_layouts() -> None:
+    from src.extraction.completeness import find_total_mismatches
+    from src.extraction.extractors.base import ExtractedTable
+
+    def tbl(rows: list[list[str]]) -> ExtractedTable:
+        return ExtractedTable(table_title="T", flattened_headers=["Row", "A", "B"], rows_json=rows,
+                              row_count=len(rows), col_count=3, extractor="vision_llm")
+
+    # p96: Ministers misread as '-' (total 6), other column adds up
+    bad = tbl([["Core department", "-", "2,572"], ["ALBs", "–", "1,004"], ["Total persons employed", "6", "3,576"]])
+    assert find_total_mismatches([bad]) == ["T:Total persons employed:A"]
+    ok = tbl([
+        ["Budget", "", "611"], ["Spend:", "", ""],                     # a heading row starts a new section
+        ["Pay", "202", "595"], ["Of which for Chair", "9", "23"],       # 'of which' is part of the row above
+        ["Non-Pay", "1", "3"], ["Total spend", "203", "598"],
+        ["Current liabilities", "", ""], ["Payable", "(4)", "–"], ["Total current liabilities", "(4)", "–"],
+        ["Total net assets", "199", "598"],                              # = earlier totals added together
+        ["Total assets less liabilities", "1", "2"],                     # not a sum of the rows above
+        ["Item x", "1.04", "1"], ["Item y", "2.03", "1"], ["Total", "3.08", "2"],  # rounding: one unit per row
+    ])
+    assert find_total_mismatches([ok]) == []
+
+
+def test_total_mismatch_fails_the_completeness_check(tmp_path) -> None:
+    from src.extraction.completeness import evaluate_page_completeness
+    from src.extraction.extractors.base import ExtractedTable
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO(); Image.new("RGB", (200, 200), "white").save(buf, format="PNG")
+    # column B adds up, so the rows above are complete and column A's total is wrong
+    table = ExtractedTable(table_title="T", flattened_headers=["Row", "A", "B"],
+                           rows_json=[["x", "1", "4"], ["y", "2", "5"], ["Total", "9", "9"]],
+                           row_count=3, col_count=3, extractor="vision_llm", confidence=0.95)
+    res = PageExtractionResult(physical_page_num=1, extractor="vision_llm", extractor_version="g", tables=[table],
+                               units=[ExtractedUnit(content_text="Table of values x y total", confidence=0.95, extractor="vision_llm")],
+                               mean_confidence=0.95)
+    report = evaluate_page_completeness(res, buf.getvalue(), Settings(data_dir=tmp_path))
+    assert "table_total_mismatch:1" in report.reasons and not report.passed
+
+
+def test_total_check_allows_a_continued_table_and_a_grand_total_of_a_total_plus_rows() -> None:
+    from src.extraction.completeness import find_total_mismatches
+    from src.extraction.extractors.base import ExtractedTable
+
+    def tbl(rows: list[list[str]]) -> ExtractedTable:
+        return ExtractedTable(table_title="T", flattened_headers=["Row", "A", "B"], rows_json=rows,
+                              row_count=len(rows), col_count=3, extractor="vision_llm")
+
+    # p201: the first rows are on the previous page, so no column adds up
+    continued = tbl([["Cash", "42", "46"], ["Other debtors", "36", "91"], ["Total assets bearing credit risk", "6,583", "6,573"]])
+    continued_dash = ExtractedTable(table_title="T", flattened_headers=["Row", "A", "B"], row_count=3, col_count=3,
+                                    extractor="vision_llm",
+                                    rows_json=[["Creditors", "322", "–"], ["Other", "150", "–"], ["Total", "493", "–"]])
+    # p109: 'Total Budget and Non-budget' = 'Total Budget Expenditure' + 'Non-budget'
+    grand = tbl([["Resource", "10", "5"], ["Capital", "20", "5"], ["Total Budget Expenditure", "30", "10"],
+                 ["Non-Budget Expenditure", "–", "2"], ["Total Budget and Non-budget", "30", "12"]])
+    # p116: a total over several sub-headed groups of rows
+    across_headings = tbl([["Outturn", "5", "5"], ["Adjustments A", "", ""], ["a", "(3)", "1"], ["Adjustments B", "", ""],
+                           ["b", "10", "1"], ["Total", "7", "2"]])  # the adjustments only, not 'Outturn' above them
+    assert find_total_mismatches([continued, continued_dash, grand, across_headings]) == []

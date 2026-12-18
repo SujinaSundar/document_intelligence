@@ -20,9 +20,15 @@ import pymupdf
 from pydantic import BaseModel, Field
 
 from src.config import Settings, get_settings
-from src.extraction.completeness import CompletenessReport, evaluate_page_completeness
+from src.extraction.completeness import (
+    CompletenessReport,
+    evaluate_page_completeness,
+    find_ocr_misreads,
+    find_total_mismatches,
+    fix_ocr_misreads,
+)
 from src.extraction.extractors.azure_layout import AzureLayoutExtractor, AzureQuotaOrOutageError
-from src.extraction.extractors.base import BBox, ExtractedUnit, PageExtractionResult
+from src.extraction.extractors.base import BBox, ExtractedTable, ExtractedUnit, PageExtractionResult
 from src.extraction.extractors.docling_ext import DoclingLocalExtractor, DoclingMode, MODE_FAST, MODE_TABLE
 from src.extraction.extractors.pymupdf_ext import PyMuPDFExtractor
 from src.extraction.extractors.vision_llm import VisionLLMExtractor, VisionLLMUnavailableError
@@ -49,6 +55,27 @@ class DocumentExtractionResult(BaseModel):
 
     source_id: UUID | None = None
     pages: list[RoutedPageResult] = Field(default_factory=list)
+
+
+def fix_result_ocr_misreads(result: PageExtractionResult) -> PageExtractionResult:
+    """Copy of an OCR result with unambiguous digit/letter confusions fixed in units and tables (the cached
+    result is left as OCR produced it). raw_metadata.ocr_misreads_fixed counts the fixes."""
+    before = len(find_ocr_misreads(result.units, result.tables))
+    if not before:
+        return result
+    units = [u.model_copy(update={"content_text": fix_ocr_misreads(u.content_text)}) for u in result.units]
+    tables = [
+        t.model_copy(update={
+            "table_title": fix_ocr_misreads(t.table_title) if t.table_title else t.table_title,
+            "flattened_headers": [fix_ocr_misreads(h) for h in t.flattened_headers],
+            "rows_json": [[fix_ocr_misreads(c) for c in row] for row in t.rows_json],
+            "markdown_text": fix_ocr_misreads(t.markdown_text),
+        })
+        for t in result.tables
+    ]
+    fixed = before - len(find_ocr_misreads(units, tables))
+    meta = {**result.raw_metadata, "ocr_misreads_fixed": fixed}
+    return result.model_copy(update={"units": units, "tables": tables, "raw_metadata": meta})
 
 
 def _rotate_image_90_steps(img: np.ndarray, angle_cw: int) -> np.ndarray:
@@ -180,6 +207,100 @@ def _bbox_overlap_ratio(inner: BBox, outer: BBox, img_w: int, img_h: int) -> flo
     inter = float((ix1 - ix0) * (iy1 - iy0))
     area_inner = max(1.0, float((ax1 - ax0) * (ay1 - ay0)))
     return inter / area_inner
+
+
+def _transposed_box(b: BBox) -> BBox:
+    """The same box with its x and y read the other way round (in the box's own coordinate space)."""
+    sw, sh = (1000.0, 1000.0) if b.coord_space == "norm_1000" else (b.width or 1000.0, b.height or 1000.0)
+    return b.model_copy(update={"x0": b.y0 / sh * sw, "y0": b.x0 / sw * sh, "x1": b.y1 / sh * sw, "y1": b.x1 / sw * sh})
+
+
+def align_vision_boxes_to_ocr(
+    vlm: PageExtractionResult, ocr: PageExtractionResult, img_w: int, img_h: int
+) -> PageExtractionResult:
+    """Copy of a vision read whose unit and table boxes are each set the right way round, checked against the OCR
+    read of the same page. Gemini is asked for y-first boxes and the reply is converted, but within one reply it
+    sometimes writes some boxes x-first and others y-first, so no single per-reply decision fits every box. A box is
+    turned only when the OCR lines carrying its own words lie clearly inside the turned box and not the stored one."""
+    ocr_lines = []
+    for u in ocr.units:
+        words = re.findall(r"\w+", u.content_text.lower())
+        if u.bbox_json is not None and u.confidence >= 0.8 and len(words) >= 2:
+            ocr_lines.append((set(words), u.bbox_json))
+    if not ocr_lines:
+        return vlm
+
+    def table_text(t: ExtractedTable) -> str:
+        return " ".join([t.table_title or "", *t.flattened_headers, *(c for row in t.rows_json for c in row)])
+
+    item_words = [set(re.findall(r"\w+", x.lower())) for x in
+                  [*(u.content_text for u in vlm.units), *(table_text(t) for t in vlm.tables)]]
+
+    def aligned(box: BBox | None, idx: int, min_lines: int) -> BBox | None:
+        if box is None:
+            return None
+        words = item_words[idx]
+        # only OCR lines that belong to this item and no other: a row label repeated in a neighbouring table would
+        # otherwise pull the box towards that table
+        own = [b for w, b in ocr_lines if len(w & words) >= 0.8 * len(w)
+               and not any(len(w & other) >= 0.8 * len(w) for j, other in enumerate(item_words) if j != idx)]
+        if len(own) < min_lines:
+            return None
+        turned = _transposed_box(box)
+        inside = sum(_bbox_overlap_ratio(b, box, img_w, img_h) for b in own) / len(own)
+        inside_turned = sum(_bbox_overlap_ratio(b, turned, img_w, img_h) for b in own) / len(own)
+        return turned if inside_turned >= 0.5 and inside_turned > inside + 0.3 else None
+
+    units, tables, turned = [], [], 0
+    for i, u in enumerate(vlm.units):
+        nb = aligned(u.bbox_json, i, 1)
+        turned += nb is not None
+        units.append(u.model_copy(update={"bbox_json": nb}) if nb is not None else u)
+    for i, t in enumerate(vlm.tables):
+        nb = aligned(t.bbox_json, len(vlm.units) + i, 2)  # a table's words are common: want two of its own OCR lines
+        turned += nb is not None
+        tables.append(t.model_copy(update={"bbox_json": nb}) if nb is not None else t)
+    if not turned:
+        return vlm
+    meta = {**vlm.raw_metadata, "boxes_turned_to_match_ocr": turned}
+    return vlm.model_copy(update={"units": units, "tables": tables, "raw_metadata": meta})
+
+
+def fill_vision_gaps_from_ocr(
+    vlm: PageExtractionResult, ocr: PageExtractionResult, img_w: int, img_h: int
+) -> PageExtractionResult:
+    """Copy of a vision read plus the OCR text lines lying where the vision read has no unit or table: a vision
+    model can skip whole graphics (a donut, a treemap), and printed text must not be lost because of it."""
+    covered = [b for b in [*(u.bbox_json for u in vlm.units), *(t.bbox_json for t in vlm.tables)] if b is not None]
+    vlm_tokens = re.findall(r"\w+", " ".join(
+        [u.content_text for u in vlm.units]
+        + [" ".join([t.table_title or "", *t.flattened_headers, *(c for row in t.rows_json for c in row)]) for t in vlm.tables]
+    ).lower())
+    vlm_words = set(vlm_tokens)
+    vlm_pairs = set(zip(vlm_tokens, vlm_tokens[1:]))
+
+    def is_gap(u: ExtractedUnit) -> bool:
+        words = re.findall(r"\w+", u.content_text.lower())
+        return bool(
+            u.bbox_json is not None
+            and u.unit_type in {"text", "heading", "footnote"}
+            and words
+            and u.confidence >= 0.8  # low OCR confidence: often garbled (upside-down or decorative text)
+            # vision boxes are loose, so a line whose words and numbers the vision read already has is not a gap
+            and (
+                # word pairs, not single words: a skipped line shares common words ('pension', 'which') with the page
+                (sum(p in vlm_pairs for p in zip(words, words[1:])) / (len(words) - 1) if len(words) >= 3
+                 else sum(w in vlm_words for w in words) / len(words)) < 0.5
+                or any(w not in vlm_words for w in words if w.isdigit())
+            )
+            and max((_bbox_overlap_ratio(u.bbox_json, c, img_w, img_h) for c in covered), default=0.0) < 0.5
+        )
+
+    gaps = [u for u in ocr.units if is_gap(u)]
+    if not gaps:
+        return vlm
+    meta = {**vlm.raw_metadata, "ocr_gap_fill_units": len(gaps)}
+    return vlm.model_copy(update={"units": [*vlm.units, *gaps], "raw_metadata": meta})
 
 
 class ExtractionCache:
@@ -576,6 +697,7 @@ class ExtractionRouter:
                 source_id=source_id,
             )
             if strip_result is not active_result:
+                strip_result = fix_result_ocr_misreads(strip_result)
                 strip_report = evaluate_page_completeness(strip_result, png_bytes, self.settings, profile=profile)
                 tool_chain = f"{tool_chain}+strip_ocr" if "strip_ocr" not in tool_chain else tool_chain
                 active_result = strip_result
@@ -674,10 +796,20 @@ class ExtractionRouter:
 
         if vlm_result is not None:
             vlm_report = evaluate_page_completeness(vlm_result, png_bytes, self.settings, profile=profile)
+            vlm_tool = "vision_llm"
+            # every vision read: a model can skip a paragraph or a graphic and still pass the coverage check
+            if active_result.units:
+                # boxes first: the gap-fill looks for OCR lines lying outside every vision box
+                vlm_result = align_vision_boxes_to_ocr(vlm_result, active_result, img_w, img_h)
+                filled = fill_vision_gaps_from_ocr(vlm_result, active_result, img_w, img_h)
+                if filled is not vlm_result:
+                    vlm_result = filled
+                    vlm_report = evaluate_page_completeness(vlm_result, png_bytes, self.settings, profile=profile)
+                    vlm_tool = "vision_llm+ocr_fill"
             status = "escalated" if vlm_report.passed else "partially_completed"
             return RoutedPageResult(
                 physical_page_num=pnum,
-                selected_tool=f"{tool_chain}->vision_llm",
+                selected_tool=f"{tool_chain}->{vlm_tool}",
                 escalated_to_vlm=True,
                 status=status,
                 completeness=vlm_report,
@@ -792,15 +924,15 @@ class ExtractionRouter:
         doc_fp = self.docling_ext.cache_fingerprint(mode=mode)
         cached_doc = self.cache.get(png_hash, mode, doc_fp, physical_page_num)
         if cached_doc is not None:
-            return cached_doc
+            return fix_result_ocr_misreads(cached_doc)
         res = self.docling_ext.extract_page_png(
             png_bytes,
             physical_page_num=physical_page_num,
             source_id=source_id,
             mode=mode,
         )
-        self.cache.put(png_hash, mode, doc_fp, res)
-        return res
+        self.cache.put(png_hash, mode, doc_fp, res)  # cache keeps OCR's own text; fixes are re-applied on read
+        return fix_result_ocr_misreads(res)
 
     def _extract_layout_with_fallback(
         self,
@@ -961,6 +1093,8 @@ class ExtractionRouter:
             "low_mean_confidence",
             "degenerate",
             "sparse_col",
+            "box_diagram",  # diagrams need the whole page, not crops
+            "ocr_misreads",  # misreads are spread through the text: re-read the whole page
         )
         if any(any(flag in r for flag in whole_page_flags) for r in active_report.reasons):
             return None
@@ -1123,7 +1257,7 @@ class ExtractionRouter:
 
         prev_row = conn.execute(
             """
-            SELECT run_id
+            SELECT run_id, completeness_passed, selected_tool
             FROM extraction_runs
             WHERE source_id = %s AND physical_page_num = %s AND is_current = TRUE
             LIMIT 1
@@ -1131,6 +1265,34 @@ class ExtractionRouter:
             (str(source_id), pnum),
         ).fetchone()
         prev_run_id = str(prev_row["run_id"]) if prev_row else None
+
+        def _vision_read(tool: str | None) -> bool:
+            return str(tool or "").rsplit("->", 1)[-1].startswith("vision_llm")
+
+        prev_passed = bool(prev_row is not None and prev_row["completeness_passed"])
+        if prev_passed:
+            # a stored pass predates later checks: re-check the stored tables' totals
+            prev_tables = conn.execute(
+                "SELECT table_title, flattened_headers, rows_json FROM structured_tables WHERE extraction_run_id = %s",
+                (prev_run_id,),
+            ).fetchall()
+            prev_passed = not find_total_mismatches([dict(t) for t in prev_tables])
+
+        # A failing vision re-read never replaces a passing vision read (vision models vary between calls and
+        # versions), and a failing OCR fallback never replaces any vision read. Both are kept for audit only.
+        # An OCR read is replaced: the router escalates only when that read fails today's checks.
+        keep_previous = bool(
+            prev_row is not None
+            and _vision_read(prev_row["selected_tool"])
+            and not routed.completeness.passed
+            and (
+                (prev_passed and _vision_read(routed.selected_tool))
+                # the vision call failed (e.g. HTTP 503) and the router fell back to the OCR read it escalated from
+                or not _vision_read(routed.selected_tool)
+            )
+        )
+        if keep_previous:
+            notes = f"{notes + '; ' if notes else ''}failed re-read: kept current run {prev_run_id}"
 
         issues_list = list(dict.fromkeys(routed.completeness.reasons))
         run_row = conn.execute(
@@ -1164,19 +1326,20 @@ class ExtractionRouter:
         assert run_row is not None
         new_run_id = UUID(str(run_row["run_id"]))
 
-        if prev_run_id is not None:
+        if not keep_previous:
+            if prev_run_id is not None:
+                conn.execute(
+                    """
+                    UPDATE extraction_runs
+                    SET is_current = FALSE, superseded_by_run_id = %s
+                    WHERE run_id = %s
+                    """,
+                    (str(new_run_id), prev_run_id),
+                )
             conn.execute(
-                """
-                UPDATE extraction_runs
-                SET is_current = FALSE, superseded_by_run_id = %s
-                WHERE run_id = %s
-                """,
-                (str(new_run_id), prev_run_id),
+                "UPDATE extraction_runs SET is_current = TRUE WHERE run_id = %s",
+                (str(new_run_id),),
             )
-        conn.execute(
-            "UPDATE extraction_runs SET is_current = TRUE WHERE run_id = %s",
-            (str(new_run_id),),
-        )
 
         # Avoid primary-key collisions when persisting a re-extraction while keeping history immutable.
         candidate_unit_ids = [str(u.unit_id) for u in routed.extraction.units]
@@ -1271,6 +1434,12 @@ class ExtractionRouter:
                     tbl.extractor or routed.selected_tool,
                 ),
             )
+
+        if keep_previous:
+            logger.warning(
+                "page %s: failed vision re-read %s kept for audit; current run %s stays", pnum, new_run_id, prev_run_id
+            )
+            return new_run_id
 
         if routed.completeness.passed:
             conn.execute(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any, Iterable
 
 import cv2
@@ -60,6 +61,27 @@ def _field(obj: Any, name: str, default: Any = None) -> Any:
     if isinstance(obj, dict):
         return obj.get(name, default)
     return getattr(obj, name, default)
+
+
+def _axis_number(cell: Any) -> float | None:
+    s = str(cell if cell is not None else "").strip().replace(",", "")
+    s = "0" if s in {"O", "o"} else s  # OCR reads a 0 tick as the letter O
+    m = re.fullmatch(r"\(?(-?\d+(?:\.\d+)?)\)?%?", s)
+    if not m:
+        return None
+    v = float(m.group(1))
+    return -v if s.startswith("(") else v
+
+
+def _is_axis_scale(column: list[Any]) -> bool:
+    """>= 5 numbers going DOWN by one common step in >= 70% of steps (OCR drops ticks and minus signs).
+    Years and row/note numbers go up, so they never match."""
+    vals = [v for v in map(_axis_number, column) if v is not None]
+    if len(vals) < 5:
+        return False
+    steps = [round(b - a, 6) for a, b in zip(vals, vals[1:], strict=False)]
+    step, count = Counter(steps).most_common(1)[0]
+    return step < 0 and count / len(steps) >= 0.7
 
 
 def detect_table_or_chart_anomalies(
@@ -142,6 +164,10 @@ def detect_table_or_chart_anomalies(
                 anomalies.append(
                     f"shifted_or_empty_column:table_{idx} (empty_cols={non_note_empty_cols}/{col_count})"
                 )
+
+        # Rule 2c: first column is a chart's y-axis scale read top-down (OCR of a plotted chart taken as a grid)
+        if _is_axis_scale(([headers[0]] if headers else []) + [r[0] for r in rows if r]):
+            anomalies.append(f"chart_axis_table:table_{idx}")
 
     # Rule 3: High-vector figure/chart region with unstructured axis/label fragments
     vector_count = int(_field(profile, "vector_drawing_count", 0) or 0)
@@ -299,6 +325,225 @@ def _detect_unit_quality_outliers(
     return low_conf, garbled, bboxes
 
 
+def detect_box_diagram(gray: np.ndarray, min_linked_boxes: int = 4) -> bool:
+    """True when the page shows a box-and-line diagram: >= min_linked_boxes separate boxes joined by connector lines.
+
+    Works on the rendered image, so text stored as vector outlines or scans behaves the same. Table cells are
+    excluded because they touch each other; boxes with no line between them are not a diagram.
+    """
+    if gray is None or gray.size == 0:
+        return False
+    scale = 860.0 / gray.shape[1]  # thresholds below are tuned at ~100 DPI
+    if abs(scale - 1.0) > 0.05:
+        gray = cv2.resize(gray, (860, max(1, round(gray.shape[0] * scale))), interpolation=cv2.INTER_AREA)
+    h, w = gray.shape
+    band0, band1 = int(h * 0.06), int(h * 0.94)  # skip running header/footer bands
+
+    ink = (gray < 235).astype(np.uint8)
+    ink[:band0] = 0
+    ink[band1:] = 0
+    # filled boxes merge with the connector lines touching them: also look after opening away thin strokes
+    opened = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    contours = list(cv2.findContours(ink, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0])
+    contours += list(cv2.findContours(opened, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0])
+
+    boxes: list[tuple[int, int, int, int]] = []
+    for c in contours:
+        x, y, bw, bh = cv2.boundingRect(c)
+        if bw < w * 0.04 or bh < h * 0.012 or bw * bh > w * h * 0.12:
+            continue
+        if cv2.contourArea(c) < 0.85 * bw * bh:  # rectangle-like (clipped corners allowed)
+            continue
+        boxes.append((x, y, x + bw, y + bh))
+
+    def _area(b: tuple[int, int, int, int]) -> int:
+        return (b[2] - b[0]) * (b[3] - b[1])
+
+    def _inside(b: tuple[int, int, int, int], k: tuple[int, int, int, int], pad: int) -> bool:
+        return b[0] >= k[0] - pad and b[1] >= k[1] - pad and b[2] <= k[2] + pad and b[3] <= k[3] + pad
+
+    kept: list[tuple[int, int, int, int]] = []
+    for b in sorted(boxes, key=_area, reverse=True):  # dedupe inner/outer outlines of one box
+        if not any(_inside(b, k, 6) and _area(b) > 0.6 * _area(k) for k in kept):
+            kept.append(b)
+    kept = [b for b in kept if not any(o is not b and _inside(o, b, 0) for o in kept)]  # drop frames/panels
+
+    def _gap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
+        return max(max(0, max(a[0], b[0]) - min(a[2], b[2])), max(0, max(a[1], b[1]) - min(a[3], b[3])))
+
+    separated = [b for b in kept if all(_gap(b, o) >= 8 for o in kept if o is not b)]
+    if len(separated) < min_linked_boxes:
+        return False
+
+    lines = (gray < 200).astype(np.uint8)
+    lines[:band0] = 0
+    lines[band1:] = 0
+    for x0, y0, x1, y1 in separated:
+        lines[y0 + 3 : y1 - 3, x0 + 3 : x1 - 3] = 0
+    _, labels = cv2.connectedComponents(lines)
+    boxes_by_component: dict[int, set[int]] = {}
+    r = 10  # arrowheads and connectors may stop just short of a box edge
+    for i, (x0, y0, x1, y1) in enumerate(separated):
+        oy0, oy1, ox0, ox1 = max(0, y0 - r), min(h, y1 + r), max(0, x0 - r), min(w, x1 + r)
+        ring = np.concatenate(
+            [
+                labels[oy0 : y0 + 4, ox0:ox1].ravel(),
+                labels[y1 - 4 : oy1, ox0:ox1].ravel(),
+                labels[oy0:oy1, ox0 : x0 + 4].ravel(),
+                labels[oy0:oy1, x1 - 4 : ox1].ravel(),
+            ]
+        )
+        for comp in set(ring.tolist()) - {0}:
+            boxes_by_component.setdefault(comp, set()).add(i)
+    linked: set[int] = set()
+    for members in boxes_by_component.values():
+        if len(members) >= 2:
+            linked |= members
+    return len(linked) >= min_linked_boxes
+
+
+# OCR confusing digits with look-alike letters: "2o25", "3l March", "l0-Year", "c0mpleted", "fina1"
+_OCR_MISREAD_RE = re.compile(
+    r"(?<![\w.])(?=[0-9oOlI]*[0-9])(?=[0-9oOlI]*[oOlI])[0-9oOlI]{2,}(?!\w)"  # number with o/O/l/I in it
+    r"|[a-z][01][a-z]"  # 0 or 1 inside a lowercase word
+)
+
+
+def _misread_matches(text: str) -> list[tuple[re.Match[str], int, str]]:
+    """(match, word start, enclosing word) for each digit/letter confusion. Words with '/', '@' or several digits and letters
+    (URLs, emails, hashes, codes) are skipped: those mix digits and letters on purpose."""
+    out = []
+    for m in _OCR_MISREAD_RE.finditer(text):
+        start = text.rfind(" ", 0, m.start()) + 1
+        end = text.find(" ", m.end())
+        word = text[start: end if end >= 0 else len(text)]
+        digits, letters = sum(c.isdigit() for c in word), sum(c.isalpha() for c in word)
+        if "/" in word or "@" in word or (digits >= 3 and letters >= 3):
+            continue
+        out.append((m, start, word))
+    return out
+
+
+def _table_texts(tbl: Any) -> list[str]:
+    return ([str(_field(tbl, "table_title", "") or "")]
+            + [str(h or "") for h in (_field(tbl, "flattened_headers", None) or [])]
+            + [str(c or "") for row in (_field(tbl, "rows_json", None) or []) for c in row])
+
+
+def find_ocr_misreads(units: Iterable[Any], tables: Iterable[Any]) -> list[str]:
+    """Digit/letter confusions left in OCR text (units, table titles, headers and cells)."""
+    texts = [str(_field(u, "content_text", "") or "") for u in units]
+    for tbl in tables:
+        texts += _table_texts(tbl)
+    return [m.group(0) for t in texts for m, _, _ in _misread_matches(t)]
+
+
+_TO_DIGIT = str.maketrans("oOlI", "0011")
+_TO_LETTER = str.maketrans("01", "ol")
+
+
+def fix_ocr_misreads(text: str) -> str:
+    """Undo the unambiguous confusions: a number with o/O/l/I in it gets digits ('3l March' -> '31 March',
+    '2o25' -> '2025'); a lowercase word whose only digits are 0/1 gets letters ('c0mpleted' -> 'completed').
+    Anything else is left for a better read."""
+    edits: list[tuple[int, int, str]] = []
+    for m, w0, word in _misread_matches(text):
+        tok = m.group(0)
+        if set(tok) <= set("0123456789oOlI"):  # a number
+            edits.append((m.start(), m.end(), tok.translate(_TO_DIGIT)))
+            continue
+        lead = len(word) - len(word.lstrip("([\"'"))
+        core = word.strip(".,;:!?()[]'\"")
+        if all(c.isalpha() or c in "01" for c in core):  # a word whose only digits are 0/1
+            edits.append((w0 + lead, w0 + lead + len(core), core.translate(_TO_LETTER)))
+    for a, b, rep in sorted(set(edits), reverse=True):
+        text = text[:a] + rep + text[b:]
+    return text
+
+
+_TOTAL_NUM_RE = re.compile(r"^\(?-?[£$€]?\d[\d,]*(?:\.\d+)?\)?$")
+_DASH_CELLS = {"-", "–", "—", "nil"}
+_TOTAL_LABEL_RE = re.compile(r"^\s*total\b", re.IGNORECASE)
+_PART_OF_ROW_ABOVE_RE = re.compile(r"^\s*(of which|including|includes)\b", re.IGNORECASE)
+# a total that is not a plain sum of the rows above it
+_NOT_A_SUM_RE = re.compile(r"\b(less|net|after|before|excluding|average|movement|change|%)\b|%", re.IGNORECASE)
+
+
+def _total_cell(cell: Any) -> tuple[float, int] | None:
+    """(value, decimals) of a table amount; a dash is 0. None when the cell is not a plain amount."""
+    text = str(cell or "").strip().replace(" ", "").replace("−", "-")
+    if text.lower() in _DASH_CELLS:
+        return 0.0, 0
+    if not _TOTAL_NUM_RE.match(text):
+        return None
+    negative = text.startswith("(") and text.endswith(")") or text.startswith("-")
+    digits = text.strip("()").lstrip("-").lstrip("£$€").replace(",", "")
+    decimals = len(digits.split(".")[1]) if "." in digits else 0
+    value = float(digits)
+    return (-value if negative else value), decimals
+
+
+def find_total_mismatches(tables: Iterable[Any]) -> list[str]:
+    """Table 'Total' rows that no reading of the rows above them adds up to: '<title>:<row>:<column>'.
+
+    Readings per column: the rows since the previous total, the previous totals (a grand total of subtotals), both,
+    or the last total plus the rows after it. A small rounding difference (one unit of the last decimal place per
+    addend) is allowed. A total with no heading or total above it may continue a table from the previous page, so
+    there a column is flagged only when another column of the same row adds up (the rows above are complete).
+    Note: a document whose own figures do not add up is flagged too.
+    """
+    out: list[str] = []
+    for tbl in tables:
+        rows = [list(r) for r in (_field(tbl, "rows_json", []) or [])]
+        headers = list(_field(tbl, "flattened_headers", []) or [])
+        title = _field(tbl, "table_title", "") or ""
+        block: list[list[Any]] = []
+        since_total: list[list[Any]] = []  # like block, but sub-headings do not split it
+        since_heading: list[list[Any]] | None = None  # rows after the first sub-heading since the last total
+        totals: list[list[Any]] = []
+        block_from_table_start = True
+        for row in rows:
+            label = str(row[0] if row else "").strip()
+            if not _TOTAL_LABEL_RE.match(label):
+                if label and not any(str(c or "").strip() for c in row[1:]):
+                    block, block_from_table_start = [], False  # a heading row ('Spend:') starts a new section
+                    if since_heading is None:
+                        since_heading = []
+                    continue
+                if not _PART_OF_ROW_ABOVE_RE.match(label) and any(_total_cell(c) is not None and str(c).strip() for c in row[1:]):
+                    block.append(row)
+                    since_total.append(row)
+                    if since_heading is not None:
+                        since_heading.append(row)
+                continue
+            if not _NOT_A_SUM_RE.search(label):
+                bad_cols, good_cols = [], 0
+                for j in range(1, len(row)):
+                    total = _total_cell(row[j])
+                    if total is None or not str(row[j]).strip():
+                        continue
+                    # one row above can be a total's only part
+                    groups = [(block, 1), (since_total, 2), (since_heading or [], 2), (totals, 2), (block + totals, 2),
+                              (totals[-1:] + block, 2)]
+                    candidates = []
+                    for group, min_rows in groups:
+                        cells = [_total_cell(r[j]) if j < len(r) else None for r in group]
+                        if len(group) >= min_rows and all(c is not None for c in cells):
+                            dec = max([total[1], *(c[1] for c in cells)])
+                            candidates.append((sum(c[0] for c in cells), len(cells) * 10 ** -dec))
+                    if not candidates:
+                        continue
+                    if all(abs(sv - total[0]) > tol + 1e-9 for sv, tol in candidates):
+                        bad_cols.append(headers[j] if j < len(headers) else f"col_{j + 1}")
+                    elif total[0] != 0:  # a column of dashes adding up shows nothing about missing rows
+                        good_cols += 1
+                if bad_cols and (not (block_from_table_start and not totals) or good_cols):
+                    out.extend(f"{title}:{label}:{col}" for col in bad_cols)
+            totals.append(row)
+            block, since_total, since_heading, block_from_table_start = [], [], None, False
+    return out
+
+
 def evaluate_page_completeness(
     result: PageExtractionResult,
     png_bytes: bytes,
@@ -421,6 +666,8 @@ def evaluate_page_completeness(
     if result.extractor != "vision_llm":
         if result.raw_metadata.get("unparsed_multicolumn_table"):
             table_anomalies.append("unparsed_multicolumn_borderless_table")
+        if result.raw_metadata.get("table_text_loss"):  # OCR text inside a table box that no cell kept
+            table_anomalies.append(f"table_text_loss:{result.raw_metadata['table_text_loss']}")
         degenerate_anomalies = detect_table_or_chart_anomalies(
             result.tables, result.units, profile=profile
         )
@@ -428,8 +675,20 @@ def evaluate_page_completeness(
             if anom not in table_anomalies:
                 table_anomalies.append(anom)
 
+    # (c1) a Total row that the rows above it do not add up to: a misread cell, a dropped row or a shifted column
+    total_mismatches = find_total_mismatches(result.tables)
+    if total_mismatches:
+        table_anomalies.extend(f"total_mismatch:{m}" for m in total_mismatches)
+        reasons.append(f"table_total_mismatch:{len(total_mismatches)}")
+
     if table_anomalies:
         reasons.append("table_anomaly")
+
+    # (c2) OCR digit/letter misreads: values and dates must be exact, so the page needs a better read
+    if result.extractor != "vision_llm" and not result.extractor.startswith("pymupdf"):
+        misreads = find_ocr_misreads(result.units, result.tables)
+        if misreads:
+            reasons.append(f"ocr_misreads:{len(misreads)}")
 
     # (d) Low confidence or un-interpreted figure/chart regions
     if (
@@ -447,6 +706,10 @@ def evaluate_page_completeness(
     )
     if has_uninterpreted_visual:
         reasons.append("figure_or_chart_region")
+
+    # box-and-line diagrams lose their hierarchy in OCR text: send them to the vision model
+    if result.extractor != "vision_llm" and detect_box_diagram(gray):
+        reasons.append("box_diagram")
 
     uncovered_text_strips: list[list[int]] = []
     low_conf_outliers = 0

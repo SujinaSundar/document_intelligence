@@ -40,6 +40,10 @@ class StitchReport(BaseModel):
     inherited_headings_count: int = 0
 
 
+# pseudo table box just above the running-footer band (footers are y0 >= 0.88 in _resolve_table_heading_context)
+_PAGE_FOOT_BOX = {"x0": 0.0, "y0": 870.0, "x1": 1000.0, "y1": 875.0, "coord_space": "norm_1000"}
+
+
 def _parse_json_list(value: Any) -> list[Any]:
     if value is None:
         return []
@@ -107,13 +111,37 @@ def _is_top_banner_only_heading(
     return False
 
 
+def _margin_text_key(text: Any) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+
+
+def running_margin_texts(units_by_page: dict[int, list[dict[str, Any]]], min_pages: int = 3) -> frozenset[str]:
+    """Texts printed in the top or bottom page margin on at least min_pages pages: running headers and footers
+    (e.g. a section tab like 'Financial Statements'), as opposed to a heading that starts a new note at a page top."""
+    pages_by_text: dict[str, set[int]] = {}
+    for pnum, units in units_by_page.items():
+        for u in units:
+            box = _norm_bbox_coords(u.get("bbox_json"))
+            if box is None or 0.12 < box[1] < 0.88:
+                continue
+            key = _margin_text_key(u.get("content_text"))
+            if key:
+                pages_by_text.setdefault(key, set()).add(pnum)
+    return frozenset(k for k, pages in pages_by_text.items() if len(pages) >= min_pages)
+
+
 def _intervening_boundary_stats(
     prev_table: dict[str, Any],
     next_table: dict[str, Any],
     prev_units: list[dict[str, Any]],
     next_units: list[dict[str, Any]],
+    running_texts: frozenset[str] | None = None,
 ) -> tuple[int, int, bool]:
-    """Measure prose chars below prev_table on page p, prose chars above next_table on p+1, and new headings."""
+    """Measure prose chars below prev_table on page p, prose chars above next_table on p+1, and new headings.
+
+    With running_texts (see running_margin_texts), only those repeated margin texts are skipped at the page top, so
+    a note heading or an intro sentence printed in the top margin still counts; without it the whole top 12% is
+    skipped."""
     prev_box = _norm_bbox_coords(prev_table.get("bbox_json"))
     next_box = _norm_bbox_coords(next_table.get("bbox_json"))
 
@@ -139,9 +167,13 @@ def _intervening_boundary_stats(
             if utype in {"footnote", "figure", "chart"}:
                 continue
             ubox = _norm_bbox_coords(u.get("bbox_json"))
-            if ubox is None or ubox[1] <= 0.12 or ubox[1] >= 0.88:
+            if ubox is None or ubox[1] >= 0.88:
                 continue
-            if ubox[3] <= next_y0 + 0.01:
+            if ubox[1] <= 0.12 and (running_texts is None or _margin_text_key(u.get("content_text")) in running_texts):
+                continue
+            # starts above the table and reaches at most a little into it: vision boxes are loose, so a note
+            # heading right on top of a table can overlap the table's top edge
+            if ubox[3] <= next_y0 + 0.01 or (ubox[1] < next_y0 and ubox[3] <= next_y0 + 0.08):
                 txt = str(u.get("content_text") or "").strip()
                 if len(txt) <= 4 and txt.isdigit():
                     continue
@@ -160,6 +192,7 @@ def assess_table_continuation(
     *,
     prev_heading: str | None = None,
     next_heading: str | None = None,
+    running_texts: frozenset[str] | None = None,
 ) -> ContinuationAssessment:
     """Compute confidence that next_table on page p+1 is a physical continuation of prev_table on page p."""
     prev_p = int(prev_table["physical_page_num"])
@@ -240,13 +273,17 @@ def assess_table_continuation(
         if prev_unit == next_unit:
             score += 0.08
             reasons.append(f"unit_match:{prev_unit}")
+        elif "/" in prev_unit and prev_headers[1:] and prev_headers[1:] == next_headers[1:]:
+            # a table with a unit per row block (MWh / tonnes / £'000): the unit changing at the page break is the
+            # next block, not a new table, when the data columns are the same
+            reasons.append(f"unit_per_block:{prev_unit}->{next_unit}")
         else:
             score -= 0.35
             reasons.append(f"unit_mismatch:{prev_unit}!={next_unit}")
 
     # Spatial continuity between bottom of page p and top of page p+1
     chars_below, chars_above, new_heading_above = _intervening_boundary_stats(
-        prev_table, next_table, prev_units, next_units
+        prev_table, next_table, prev_units, next_units, running_texts
     )
     distinct_heading = (
         new_heading_above
@@ -266,7 +303,14 @@ def assess_table_continuation(
     if prev_rows:
         last_row = prev_rows[-1]
         first_cell = str(last_row[0] if isinstance(last_row, list) and last_row else "").strip()
-        if _TOTAL_ROW_RE.match(first_cell) and not next_has_cont:
+        if (_TOTAL_ROW_RE.match(first_cell) and not next_has_cont and prev_headers == next_headers
+                and "clean_page_boundary" in reasons and "title_mismatch" not in reasons and next_units):
+            # a subtotal at the page foot ('Total Resource DEL'), and the next page (whose text was read, so a heading
+            # would show) goes straight on with the same column headers, no other title and no heading or text in
+            # between: the table carries on with its next section
+            score += 0.05
+            reasons.append("subtotal_at_page_foot")
+        elif _TOTAL_ROW_RE.match(first_cell) and not next_has_cont:
             score -= 0.22
             reasons.append("prev_ended_with_total")
         else:
@@ -365,12 +409,18 @@ def stitch_source_tables(
             box[0] if box is not None else 999.0,
             str(d["table_id"]),
         )
-        h_path, _ = _resolve_table_heading_context(d, units_by_page.get(int(d["physical_page_num"]), []))
+        pnum = int(d["physical_page_num"])
+        h_path, _ = _resolve_table_heading_context(d, units_by_page.get(pnum, []))
+        if h_path is None and units_by_page.get(pnum - 1):
+            # No heading above the table on its own page (e.g. top of the page): it still sits under the last
+            # heading of the previous page, which is the heading a table at that page's foot would get.
+            h_path, _ = _resolve_table_heading_context({"bbox_json": _PAGE_FOOT_BOX}, units_by_page[pnum - 1])
         d["_own_heading"] = h_path
         tables_by_page.setdefault(int(d["physical_page_num"]), []).append(d)
 
     for p_tables in tables_by_page.values():
         p_tables.sort(key=lambda item: item["_sort_key"])
+    running_texts = running_margin_texts(units_by_page)
 
     # Walk pages in ascending order creating groups of linked segments
     groups: list[dict[str, Any]] = []
@@ -397,6 +447,7 @@ def stitch_source_tables(
                     units_by_page.get(pnum, []),
                     prev_heading=prev_eff_heading,
                     next_heading=tbl["_own_heading"],
+                    running_texts=running_texts,
                 )
                 if assessment.decision == "auto_link":
                     eff_heading, did_inherit = _merge_heading_inheritance(

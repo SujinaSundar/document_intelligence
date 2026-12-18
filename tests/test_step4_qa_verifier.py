@@ -742,6 +742,8 @@ def test_step4_echo_guard_rerank_cap_token_budget_unwrap_and_verifier_normalizat
         local_only=False,
         gemini_api_key="fake-key",
         gemini_model="gemini-3.5-flash-lite",
+        gemini_qa_fallback_model="qa-fallback-model",
+        qa_retry_delay_seconds=0.0,
         data_dir=tmp_path,
         raw_attachments_dir=tmp_path / "raw",
         quarantine_dir=tmp_path / "quarantine",
@@ -897,10 +899,12 @@ def test_step4_echo_guard_rerank_cap_token_budget_unwrap_and_verifier_normalizat
 
         # 3. Verify qa_synthesis prompt context <= 4,000 tokens, wrapped CandidateAnswer JSON unwrap, and 30s timeout / max_retries=1
         seen_timeouts: list[float] = []
+        seen_models: list[str] = []
         synth_calls = {"count": 0}
 
         def _wrapped_gemini_handler(request: httpx.Request) -> httpx.Response:
             synth_calls["count"] += 1
+            seen_models.append(request.url.path.rsplit("/", 1)[-1].split(":")[0])
             seen_timeouts.append(float(request.extensions.get("timeout", {}).get("read", 0.0)))
             if synth_calls["count"] == 1:
                 # Simulate wrapped CandidateAnswer inside single nested key + finishReason=STOP after retry test via HTTP 500 first
@@ -968,6 +972,7 @@ def test_step4_echo_guard_rerank_cap_token_budget_unwrap_and_verifier_normalizat
             conn=conn,
         )
         assert synth_calls["count"] == 2  # initial attempt + max_retries=1
+        assert seen_models == ["gemini-3.5-flash-lite", "qa-fallback-model"]  # the retry goes to the fallback model
         assert cand is not None and cand.is_supported is True
         assert cand.reported_values[0].entity == "Annex B"
         verified_wrapped = verifier.verify(conn, cand, thread_id=tid)
@@ -1708,3 +1713,458 @@ def test_verifier_grounds_physical_page_num_in_chunk_corpus(tmp_path: Path) -> N
 
 
 
+
+
+def test_split_table_is_one_citable_table_in_synthesis_prompt(tmp_path: Path) -> None:
+    """Financial.pdf p200->p201: the two halves of a stitched table reached the model as two tables keyed by raw
+    table_id. The model cited the table_id (not a chunk) or a nearby prose chunk, so verification failed, and it
+    used only one half. Each logical table must be one entry with a citable alias that maps to a retrieved chunk."""
+    from src.qa.retriever import ParentTableContext, RetrievalResult, RetrievedChunk
+    from src.qa.thread_resolver import ThreadResolution
+    from src.qa.verifier import QAPipeline, _resolve_candidate_aliases
+
+    sid, lid, t200, t201 = uuid4(), uuid4(), uuid4(), uuid4()
+    half200 = ParentTableContext(table_id=t200, source_id=sid, physical_page_num=200, logical_table_id=lid, segment_order=1,
+                                 markdown_text="| In m | 2025 |\n| --- | --- |\n| Equities | 633 |")
+    half201 = ParentTableContext(table_id=t201, source_id=sid, physical_page_num=201, logical_table_id=lid, segment_order=2,
+                                 markdown_text="| In m | 2025 |\n| --- | --- |\n| Other debtors | 36 |\n| Total | 6,583 |")
+    prose = RetrievedChunk(chunk_id=uuid4(), chunk_type="prose", physical_page_num=200, content_text="Credit risk - Pool Re")
+    row = RetrievedChunk(chunk_id=uuid4(), chunk_type="table_row_group", physical_page_num=201, parent_table_id=t201,
+                         content_text="| Other debtors | 36 |", parent_table=half201)
+    ret = RetrievalResult(query="q", chunks=[prose, row], parent_tables=[half201, half200])
+
+    qa = QAPipeline(settings=Settings(local_only=True, data_dir=tmp_path))
+    prompt = qa._build_bounded_prompt("List Pool Re's assets bearing credit risk", ret, ThreadResolution()).split("CONTEXT:", 1)[1]
+    assert prompt.count("\"alias\": \"[T1]\"") == 1 and "[T2]" not in prompt
+    tables = prompt.split("\"parent_tables\"", 1)[1]
+    assert tables.index("Equities") < tables.index("Other debtors")  # halves joined in page order
+    assert tables.count("| In m | 2025 |") == 1  # repeated continuation header dropped
+    assert str(t200) not in prompt and str(t201) not in prompt
+
+    alias = qa._build_chunk_alias_map(ret)
+    cand = _resolve_candidate_aliases(
+        {"cited_chunk_ids": ["T1", str(t200)], "reported_values": [{"label": "Equities", "raw_text": "633", "chunk_id": "[T1]"}]}, alias)
+    assert cand["cited_chunk_ids"] == [str(row.chunk_id), str(row.chunk_id)]
+    assert cand["reported_values"][0]["chunk_id"] == str(row.chunk_id)
+
+
+def test_over_budget_prompt_keeps_the_joined_table_and_drops_low_ranked_chunks(tmp_path: Path) -> None:
+    """Financial.pdf p200->p201 on the local model: the prompt went over budget and every table was dropped before
+    any chunk, so the model saw only the p201 half while unrelated low-ranked prose stayed."""
+    from src.qa.retriever import ParentTableContext, RetrievalResult, RetrievedChunk
+    from src.qa.thread_resolver import ThreadResolution
+    from src.qa.verifier import QAPipeline
+
+    sid, lid, t200, t201 = uuid4(), uuid4(), uuid4(), uuid4()
+    half200 = ParentTableContext(table_id=t200, source_id=sid, physical_page_num=200, logical_table_id=lid, segment_order=1,
+                                 markdown_text="| In m | 2025 |\n| --- | --- |\n| Equities | 633 |")
+    half201 = ParentTableContext(table_id=t201, source_id=sid, physical_page_num=201, logical_table_id=lid, segment_order=2,
+                                 markdown_text="| In m | 2025 |\n| --- | --- |\n| Other debtors | 36 |\n| Total | 6,583 |")
+    top = RetrievedChunk(chunk_id=uuid4(), chunk_type="prose", physical_page_num=200, content_text="Credit risk - Pool Re")
+    row = RetrievedChunk(chunk_id=uuid4(), chunk_type="table_row_group", physical_page_num=201, parent_table_id=t201,
+                         content_text="[Section: Credit risk - Pool Re]\n| Other debtors | 36 |\n| Total | 6,583 |",
+                         parent_table=half201)
+    filler = [RetrievedChunk(chunk_id=uuid4(), chunk_type="prose", physical_page_num=10 + i,
+                             content_text=f"unrelated page {10 + i} " + "lorem ipsum dolor " * 60) for i in range(4)]
+    ret = RetrievalResult(query="q", chunks=[top, row, *filler], parent_tables=[half201, half200])
+
+    qa = QAPipeline(settings=Settings(local_only=True, data_dir=tmp_path))
+    full = qa._build_bounded_prompt("q", ret, ThreadResolution(), max_prompt_tokens=10**6)
+    prompt = qa._build_bounded_prompt("q", ret, ThreadResolution(), max_prompt_tokens=1200)
+    assert len(prompt) < len(full)
+    assert "Equities" in prompt and "Other debtors" in prompt  # both halves of the joined table survive
+    assert "Credit risk - Pool Re" in prompt and "unrelated page 13" not in prompt  # lowest rank goes first
+    assert "[C1]" in prompt
+
+
+def test_local_model_may_cite_aliases_not_invented_uuids(tmp_path: Path) -> None:
+    """qwen3-vl on Ollama cited 'c1000000-0000-...' because the reply schema forced chunk ids to UUID format while
+    the prompt names chunks C1/T2. The schema must allow the alias, which then maps to the real chunk."""
+    from src.qa.retriever import RetrievalResult, RetrievedChunk
+    from src.qa.thread_resolver import ThreadResolution
+    from src.qa.verifier import QAPipeline
+
+    chunk = RetrievedChunk(chunk_id=uuid4(), chunk_type="prose", physical_page_num=164, content_text="Net pension asset 351")
+    sent: list[dict[str, Any]] = []
+
+    def _ollama(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        reply = {"question_text": "q", "answer_text": "351", "is_supported": True, "cited_chunk_ids": ["C1"],
+                 "reported_values": [{"label": "Net pension asset", "raw_text": "351", "chunk_id": "C1"}]}
+        return httpx.Response(200, json={"message": {"content": json.dumps(reply)}, "done_reason": "stop"})
+
+    qa = QAPipeline(settings=Settings(local_only=True, data_dir=tmp_path),
+                    http_client=httpx.Client(transport=httpx.MockTransport(_ollama)))
+    cand = qa._try_ai_synthesize("q", RetrievalResult(query="q", chunks=[chunk]), ThreadResolution(),
+                                 provider="ollama", model="m", source_id=None, conn=None)  # type: ignore[arg-type]
+    assert '"uuid"' not in json.dumps(sent[0]["format"])
+    assert cand is not None and cand.cited_chunk_ids == [chunk.chunk_id]
+    assert cand.reported_values[0].chunk_id == chunk.chunk_id
+
+
+def test_local_answer_budget_is_the_model_context_minus_its_reply(tmp_path: Path) -> None:
+    from src.qa.retriever import RetrievalResult
+    from src.qa.thread_resolver import ThreadResolution
+    from src.qa.verifier import QAPipeline
+
+    seen: list[int] = []
+
+    class _Stop(Exception):
+        pass
+
+    qa = QAPipeline(settings=Settings(local_only=True, data_dir=tmp_path, ollama_num_ctx=16384, ollama_num_predict=4096))
+
+    def _record(*_a: Any, max_prompt_tokens: int, **_k: Any) -> str:
+        seen.append(max_prompt_tokens)
+        raise _Stop
+
+    qa._build_bounded_prompt = _record  # type: ignore[method-assign]
+    with pytest.raises(_Stop):
+        qa._try_ai_synthesize("q", RetrievalResult(query="q"), ThreadResolution(), provider="ollama",
+                              model="m", source_id=None, conn=None)  # type: ignore[arg-type]
+    assert seen == [16384 - 4096]
+
+
+def test_value_chunk_left_out_of_cited_list_still_counts_as_cited(tmp_path: Path) -> None:
+    """Q10 on the local model: the Royal Household's £0.5m cited the p164 chunk that prints it, but the model left
+    that chunk out of cited_chunk_ids, so the value failed as reported_value_missing_chunk."""
+    from src.db.repository import create_source_record, resolve_or_create_thread, upsert_thread_messages
+    from src.indexing.chunker import ChunkRecord
+    from src.indexing.embedder import BGEEmbedder
+    from src.intake.email_parser import ExtractedAttachment
+    from src.qa.verifier import AnswerVerifier, CandidateAnswer, ReportedValue
+
+    settings = Settings(local_only=True, data_dir=tmp_path, raw_attachments_dir=tmp_path / "raw",
+                        quarantine_dir=tmp_path / "quarantine")
+    eml = EmailMessage()
+    eml["Message-ID"] = f"<rh-cited-{uuid4().hex[:8]}@example.com>"
+    eml["From"] = "Ops <ops@example.com>"
+    eml["To"] = "Audit <audit@example.com>"
+    eml["Subject"] = "Pension composition"
+    eml["Date"] = "Mon, 14 Dec 2026 09:00:00 +0000"
+    eml.set_content("Explain the net pension asset.")
+    parsed = parse_eml_bytes(eml.as_bytes(), "rh.eml")
+
+    sofp, rh, stray = uuid4(), uuid4(), uuid4()
+    tid = None
+    with get_connection(settings) as conn:
+        try:
+            tid = resolve_or_create_thread(conn, parsed)
+            upsert_thread_messages(conn, tid, parsed.messages)
+            att = ExtractedAttachment(filename="accounts.pdf", content_type="application/pdf", raw_bytes=b"%PDF-1.4-rh",
+                                      sha256=("rhc" + uuid4().hex * 2)[:64], byte_size=11)
+            sid = create_source_record(conn, thread=parsed, attachment=att, thread_id=tid, status="indexed")
+            BGEEmbedder(settings=settings).index_chunks(conn, [
+                ChunkRecord(chunk_id=sofp, thread_id=tid, source_id=sid, physical_page_num=144, chunk_type="prose",
+                            token_count=8, content_text="Net pension asset 351 (2023-24: 331)"),
+                ChunkRecord(chunk_id=rh, thread_id=tid, source_id=sid, physical_page_num=164, chunk_type="prose",
+                            token_count=12, content_text="The Royal Household ... is a net asset of £0.5m "
+                                                         "(2023-24: net asset of £0.5m)."),
+            ], source_id=sid, thread_id=tid)
+            conn.commit()
+
+            def _cand(values: list[ReportedValue]) -> CandidateAnswer:
+                return CandidateAnswer(question_text="q", answer_text="Net pension asset £351m; Royal Household £0.5m.",
+                                       is_supported=True, reported_values=values, cited_chunk_ids=[sofp])
+
+            ok = AnswerVerifier().verify(conn, _cand([
+                ReportedValue(label="Net pension asset", raw_text="351", chunk_id=sofp),
+                ReportedValue(label="Royal Household net asset", raw_text="£0.5m", chunk_id=rh),
+            ]), thread_id=tid, source_id=sid)
+            assert ok.status == "VERIFIED", ok.verifier_checks.failure_reasons
+            assert set(ok.cited_chunk_ids) == {sofp, rh}  # the value's chunk is now listed as evidence
+
+            # still strict: a value not printed in its chunk, or a chunk that does not exist, fails
+            bad = AnswerVerifier().verify(conn, _cand([
+                ReportedValue(label="Royal Household net asset", raw_text="£0.7m", chunk_id=rh),
+            ]), thread_id=tid, source_id=sid)
+            assert bad.status == "UNSUPPORTED"
+            assert any(f.startswith("reported_value_not_verbatim") for f in bad.verifier_checks.failure_reasons)
+            gone = AnswerVerifier().verify(conn, _cand([
+                ReportedValue(label="Royal Household net asset", raw_text="£0.5m", chunk_id=stray),
+            ]), thread_id=tid, source_id=sid)
+            assert gone.status == "UNSUPPORTED"
+            assert any(f.startswith("cited_chunks_not_found_in_db") for f in gone.verifier_checks.failure_reasons)
+        finally:
+            if tid is not None:
+                conn.execute("DELETE FROM threads WHERE thread_id = %s", (str(tid),))
+                conn.commit()
+
+
+def test_list_answer_verbatim_when_each_item_is_in_chunk() -> None:
+    from src.qa.verifier import _value_verbatim_in
+
+    outline = "Figure 12\n- Quarterly risk note\n  - Fiscal Risk Group\n  - Strategy & Delivery Forum\n  - People Committee"
+    assert _value_verbatim_in(outline, "Fiscal Risk Group, People Committee, and Strategy & Delivery Forum")
+    assert _value_verbatim_in(outline, "Fiscal Risk Group; People Committee")
+    # one invented item still fails
+    assert not _value_verbatim_in(outline, "Fiscal Risk Group, Audit Committee")
+    # numeric lists stay strict: comma-split must not verify '1,234' from loose digits
+    assert not _value_verbatim_in("values 1 and 234", "1,234")
+    assert not _value_verbatim_in("rows: 12 and 7", "12, 7")
+
+
+def test_page_margin_text_keeps_only_header_and_footer_units() -> None:
+    from src.qa.verifier import _page_margin_text
+
+    def u(text: str, y0: float, y1: float, space: str = "norm_1000", height: float = 3300.0) -> dict:
+        return {"content_text": text, "bbox_json": {"x0": 0, "x1": 10, "y0": y0, "y1": y1, "coord_space": space, "height": height}}
+
+    units = [
+        u("Accountability Report", 14, 28),
+        u("HM Treasury Annual Report & Accounts 2024-25", 971, 982),
+        u("Body text about Treasury Board", 300, 320),
+        u("Footer in pixels", 3200, 3240, space="image_px"),
+        u("Pixel body", 1500, 1560, space="image_px"),
+        {"content_text": "no box", "bbox_json": None},
+    ]
+    text = _page_margin_text(units)
+    assert "Accountability Report" in text and "HM Treasury Annual Report" in text and "Footer in pixels" in text
+    assert "Body text" not in text and "Pixel body" not in text and "no box" not in text
+
+
+def test_same_page_figure_joins_results_when_its_caption_matches(tmp_path: Path) -> None:
+    """A diagram's box labels rarely repeat the question's words; its caption on the same page does."""
+    from src.indexing.chunker import ChunkRecord
+    from src.indexing.embedder import BGEEmbedder
+    from src.intake.email_parser import ExtractedAttachment
+
+    settings = Settings(
+        local_only=True,
+        data_dir=tmp_path,
+        raw_attachments_dir=tmp_path / "raw",
+        quarantine_dir=tmp_path / "quarantine",
+        extraction_cache_dir=tmp_path / "cache",
+    )
+    apply_schema(settings=settings)
+    embedder = BGEEmbedder(settings=settings)
+
+    eml = EmailMessage()
+    eml["Message-ID"] = f"<figure-page-{uuid4().hex[:8]}@example.com>"
+    eml["From"] = "Ops <ops@example.com>"
+    eml["To"] = "Fin <fin@example.com>"
+    eml["Subject"] = "Annual report review"
+    eml["Date"] = "Sat, 12 Dec 2026 11:00:00 +0000"
+    eml.set_content("Please review the annual report.")
+    parsed = parse_eml_bytes(eml.as_bytes(), "fig.eml")
+
+    caption_id, figure_id = uuid4(), uuid4()
+    with get_connection(settings) as conn:
+        tid = resolve_or_create_thread(conn, parsed)
+        upsert_thread_messages(conn, tid, parsed.messages)
+        att = ExtractedAttachment(
+            filename="annual_report.pdf",
+            content_type="application/pdf",
+            raw_bytes=b"%PDF-1.4-fig",
+            sha256=("fig" + uuid4().hex * 2)[:64],
+            byte_size=12,
+        )
+        sid = create_source_record(conn, thread=parsed, attachment=att, thread_id=tid, status="indexed")
+        chunks = [
+            ChunkRecord(
+                chunk_id=uuid4(), thread_id=tid, source_id=sid, physical_page_num=10 + i, chunk_type="prose",
+                token_count=25,
+                content_text=f"Levies and fines policy note {i}: the regulator reviews levies and fines each quarter.",
+            )
+            for i in range(40)
+        ]
+        # an earlier page full of small figure tiles must not use up the extra slots
+        chunks += [
+            ChunkRecord(
+                chunk_id=uuid4(), thread_id=tid, source_id=sid, physical_page_num=2, chunk_type="figure",
+                token_count=6, content_text=f"[Figure]\n{i}.{i}% growth",
+            )
+            for i in range(8)
+        ]
+        chunks.append(
+            ChunkRecord(
+                chunk_id=uuid4(), thread_id=tid, source_id=sid, physical_page_num=2, chunk_type="prose",
+                token_count=10, content_text="At a glance: levies and fines summary for the year.",
+            )
+        )
+        chunks += [
+            ChunkRecord(
+                chunk_id=caption_id, thread_id=tid, source_id=sid, physical_page_num=5, chunk_type="prose",
+                token_count=12, content_text="Figure 3: where levies and fines go. Trust Statement.",
+            ),
+            ChunkRecord(
+                chunk_id=figure_id, thread_id=tid, source_id=sid, physical_page_num=5, chunk_type="figure",
+                token_count=30,
+                content_text="[Figure]\n- Regulator A\n- Regulator B\nLinks:\n- Regulator A -> Central Office\n"
+                "- Regulator B -> Central Office\n- Central Office -> National Fund",
+            ),
+        ]
+        embedder.index_chunks(conn, chunks, source_id=sid, thread_id=tid)
+        conn.commit()
+
+        retriever = HybridRetriever(settings=settings, embedder=embedder)
+        query = "In Figure 3 of the Trust Statement, where do the levies and fines go?"
+        first_stage = {
+            str(r["chunk_id"])
+            for fn in (retriever._dense_search, retriever._tsvector_search, retriever._trgm_search)
+            for r in fn(conn, query, "c.thread_id = %s", [str(tid)], limit=20)
+        }
+        assert str(figure_id) not in first_stage  # the figure itself does not match the question
+        result = retriever.retrieve(conn, query, thread_id=tid, top_k=8, use_reranker=False)
+        got = [c.chunk_id for c in result.chunks]
+        assert caption_id in got and figure_id in got
+
+
+def test_period_from_page_label_satisfies_strict_period_check() -> None:
+    from src.qa.verifier import _period_matches_corpus
+
+    labelled = (
+        "Figure 14\nPeriod source: HM Treasury Annual Report & Accounts 2024–25\n"
+        "- HM Treasury -> £354m [2024–25, period from page] (£252m 2023-24)"
+    )
+    assert _period_matches_corpus(labelled, "2024-25")
+    # without the extraction label the current year is only implied: still rejected
+    assert not _period_matches_corpus("- HM Treasury -> £354m (£252m 2023-24)", "2024-25")
+
+
+def test_planned_search_results_are_appended_without_displacing_the_question_results() -> None:
+    from src.qa.retriever import ParentTableContext, RetrievalResult, RetrievedChunk, merge_planned_retrievals
+
+    sid = uuid4()
+
+    def chunk(page: int, table: ParentTableContext | None = None) -> RetrievedChunk:
+        return RetrievedChunk(chunk_id=uuid4(), source_id=sid, physical_page_num=page, chunk_type="prose",
+                              content_text=f"page {page}", parent_table_id=table.table_id if table else None,
+                              parent_table=table)
+
+    def table(page: int, chars: int) -> ParentTableContext:
+        return ParentTableContext(table_id=uuid4(), source_id=sid, physical_page_num=page, markdown_text="x" * chars)
+
+    base_chunks = [chunk(49) for _ in range(8)]
+    base = RetrievalResult(query="q", chunks=base_chunks)
+    ledger_tbl, big_tbl = table(144, 2000), table(150, 5000)
+    plan1 = RetrievalResult(query="figure", chunks=[base_chunks[0], chunk(48), chunk(48), chunk(48)])
+    plan2 = RetrievalResult(query="ledger", chunks=[chunk(144, ledger_tbl), chunk(150, big_tbl), chunk(152)],
+                            parent_tables=[ledger_tbl, big_tbl])
+
+    merged = merge_planned_retrievals(base, [plan1, plan2], per_query=2, max_table_chars=6000)
+    pages = [c.physical_page_num for c in merged.chunks]
+    # the question's own top 4 lead; then each planned search's top 2 new chunks; then the rest of the question's
+    # results - so a prompt trimmed from the end drops the question's weakest hits before the planned evidence
+    assert merged.chunks[:4] == base_chunks[:4] and merged.chunks[8:] == base_chunks[4:]
+    assert pages[4:8] == [48, 48, 144, 150]
+    assert [t.physical_page_num for t in merged.parent_tables] == [144]  # second table would exceed the budget
+
+
+def test_value_found_only_as_a_chart_estimate_is_not_an_exact_value() -> None:
+    from src.qa.verifier import _only_as_estimate
+
+    chart = "| 2023-24 | Assets | ~25000 |\n| 2024-25 | Liabilities | ~-200,000 |"
+    assert _only_as_estimate(chart, "25000") and _only_as_estimate(chart, "25,000")
+    assert _only_as_estimate(chart, "-200000")
+    assert not _only_as_estimate(chart, "~25000")  # the answer itself marks it as an estimate
+    assert not _only_as_estimate(chart + "\nTotal assets 25,000 printed", "25000")  # also printed exactly
+    assert not _only_as_estimate("| Total assets | 28,873 |", "28,873")
+    assert not _only_as_estimate(chart, "2500")  # a different number is not matched inside ~25000
+
+
+def test_search_planner_uses_ollama_when_offline(tmp_path: Path) -> None:
+    seen: list[dict] = []
+
+    def ollama(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append({"path": request.url.path, "body": body})
+        queries = ["Figure 2 Group total assets", "Statement of Financial Position balance sheet total assets"]
+        return httpx.Response(200, json={"message": {"content": json.dumps({"queries": queries})},
+                                         "prompt_eval_count": 120, "eval_count": 30, "done_reason": "stop"})
+
+    cfg = Settings(local_only=True, ollama_base_url="http://ollama.test:11434", data_dir=tmp_path)
+    qa = QAPipeline(settings=cfg, http_client=httpx.Client(transport=httpx.MockTransport(ollama)))
+    plan = qa._plan_searches("Compare Figure 2 total assets with the financial statements.", source_id=None, conn=None)
+    assert plan == ["Figure 2 Group total assets", "Statement of Financial Position balance sheet total assets"]
+    assert seen[0]["path"] == "/api/chat" and seen[0]["body"]["format"]["properties"]["queries"]["type"] == "array"
+
+    def down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    qa_down = QAPipeline(settings=cfg, http_client=httpx.Client(transport=httpx.MockTransport(down)))
+    assert qa_down._plan_searches("Compare A with B.", source_id=None, conn=None) == []  # falls back to one search
+
+
+def test_calculation_operand_parses_accounting_negatives_and_rejects_text_cleanly() -> None:
+    from decimal import Decimal
+
+    import pytest
+    from pydantic import ValidationError
+
+    from src.qa.calculator import CalculationOperand
+
+    def op(v: object) -> CalculationOperand:
+        return CalculationOperand(name="x", reported_value=v, raw_text=str(v))
+
+    assert op("(354)").reported_value == Decimal("-354")
+    assert op("£1,865").reported_value == Decimal("1865")
+    assert op("−7").reported_value == Decimal("-7")
+    assert op("15.1%").reported_value == Decimal("15.1") and op("-1.5 %").reported_value == Decimal("-1.5")
+    for bad in ("28.9bn", "n/a", "about 30"):
+        with pytest.raises(ValidationError):  # a ValueError the answer step's retry/fallback handles, not a crash
+            op(bad)
+
+
+def test_period_check_matches_chart_axis_dates() -> None:
+    from src.qa.verifier import _period_matches_corpus
+
+    corpus = "| 31-Mar-24 | HMT | 16.6% |\n| 31-Mar-25 | HMT | 15.1% |"
+    assert _period_matches_corpus(corpus, "31 March 2025")
+    assert _period_matches_corpus(corpus, "31 March 2024")
+    assert not _period_matches_corpus(corpus, "31 March 2023")
+    assert _period_matches_corpus("as at 31-Mar-2025", "31 March 2025")
+
+
+def test_answer_rejected_only_for_a_label_gets_one_correction_round(tmp_path: Path) -> None:
+    """Q10: the model tagged the Royal Household's £0.5m '2024-25' on a chunk printing no current year. The verifier
+    stays strict; the model is told exactly which label to fix and the corrected answer is checked again."""
+    from types import SimpleNamespace
+
+    from src.qa.retriever import RetrievalResult, RetrievedChunk
+    from src.qa.thread_resolver import ThreadResolution
+    from src.qa.verifier import CandidateAnswer, QAPipeline, ReportedValue, _label_correction
+
+    cid = uuid4()
+    labelled = CandidateAnswer(question_text="q", answer_text="Royal Household £0.5m",
+                               reported_values=[ReportedValue(label="Royal Household", raw_text="£0.5m",
+                                                              period="2024-25", chunk_id=cid)],
+                               cited_chunk_ids=[cid])
+    fixed = labelled.model_copy(update={"reported_values": [labelled.reported_values[0].model_copy(update={"period": None})]})
+    reason = f"period_mismatch:2024-25_not_in_{cid}"
+
+    note = _label_correction(labelled, [reason], {"C1": str(cid)})
+    assert note is not None and "cites [C1], which does not print the period '2024-25'" in note
+    assert str(cid) not in note  # the model sees its alias, not the id
+    assert _label_correction(labelled, [reason, "reported_value_not_verbatim:x=1"], {"C1": str(cid)}) is None
+    # a real figure cited to garbled OCR text ("fll8m"): ask for the source that prints it, then re-check strictly
+    wrong_src = _label_correction(labelled, [reason, "reported_value_not_verbatim:Royal Household=£0.5m"],
+                                  {"C1": str(cid)})
+    assert wrong_src is not None and "does not print '£0.5m' verbatim" in wrong_src
+    # arithmetic and missing evidence are never sent back
+    assert _label_correction(labelled, [reason, "ast_math_failed:bad"], {"C1": str(cid)}) is None
+    assert _label_correction(labelled, ["missing_or_insufficient_evidence"], {"C1": str(cid)}) is None
+
+    qa = QAPipeline(settings=Settings(local_only=True, data_dir=tmp_path))
+    retrieval = RetrievalResult(query="q", chunks=[RetrievedChunk(chunk_id=cid, chunk_type="prose", content_text="x")])
+    calls: list[str | None] = []
+
+    def _synth(*_a, correction=None, **_k):  # noqa: ANN001, ANN202
+        calls.append(correction)
+        return fixed if correction else labelled
+
+    def _verify(_conn, cand, **_k):  # noqa: ANN001, ANN202
+        bad = cand.reported_values[0].period is not None
+        return SimpleNamespace(status="UNSUPPORTED" if bad else "VERIFIED",
+                               verifier_checks=SimpleNamespace(failure_reasons=[reason] if bad else []))
+
+    qa.retrieve_for_question = lambda *_a, **_k: retrieval  # type: ignore[method-assign]
+    qa._synthesize = _synth  # type: ignore[method-assign]
+    qa.verifier.verify = _verify  # type: ignore[method-assign]
+    out = qa.answer_question(None, "q", resolution=ThreadResolution(), persist=False)  # type: ignore[arg-type]
+    assert out.status == "VERIFIED" and len(calls) == 2 and calls[1]
+
+    # a still-wrong correction leaves the first answer and its reasons in place
+    qa._synthesize = lambda *_a, **_k: labelled  # type: ignore[method-assign]
+    out = qa.answer_question(None, "q", resolution=ThreadResolution(), persist=False)  # type: ignore[arg-type]
+    assert out.status == "UNSUPPORTED" and out.verifier_checks.failure_reasons == [reason]

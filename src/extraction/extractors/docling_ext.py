@@ -32,9 +32,10 @@ DoclingMode = Literal["docling_fast", "docling_table"]
 MODE_FAST: DoclingMode = "docling_fast"
 MODE_TABLE: DoclingMode = "docling_table"
 _MODE_VERSIONS: dict[DoclingMode, str] = {
-    "docling_fast": "docling-fast-rapidocr-v3",
-    "docling_table": "docling-table-rapidocr-cv2-v3",
+    "docling_fast": "docling-fast-rapidocr-v4",  # v4: OCR at full 300-dpi resolution (word spaces kept)
+    "docling_table": "docling-table-rapidocr-cv2-v5",  # v5: raw_metadata.table_text_loss
 }
+OCR_MAX_SIDE_LEN = 4000  # >= A4 / US letter at 300 dpi (3508 / 3300 px)
 
 _NUMERIC_CELL_TOKEN_RE = re.compile(r"(?:\(\s*\d[\d,]*(?:\.\d+)?\s*\)|-?\d[\d,]*(?:\.\d+)?)")
 _SHORT_NUM_DASH_RE = re.compile(r"^(?:[$£€]?\s*(?:\(\s*\d[\d,]*(?:\.\d+)?\s*\)|-?\d[\d,]*(?:\.\d+)?)|[-–—]+)$")
@@ -50,7 +51,16 @@ def _get_rapidocr() -> RapidOCR:
     """Return a thread-local RapidOCR instance so bounded OCR worker threads run safely in parallel."""
     ocr = getattr(_OCR_THREAD_LOCAL, "instance", None)
     if ocr is None:
-        ocr = RapidOCR()
+        gpu_cmd = get_settings().gpu_infer_cmd
+        if gpu_cmd:
+            from src.gpu_remote import make_remote_rapidocr
+
+            ocr = make_remote_rapidocr(gpu_cmd)
+        else:
+            ocr = RapidOCR()
+        # RapidOCR shrinks the page to max_side_len (default 2000 px) before cropping text lines; a 300-dpi page
+        # (2550x3300) then loses its narrow word gaps ("workedinclosecoordinationwith"). Keep full resolution.
+        ocr.max_side_len = OCR_MAX_SIDE_LEN
         _OCR_THREAD_LOCAL.instance = ocr
     return ocr
 
@@ -100,6 +110,30 @@ def _cluster_positions(coords: list[int], gap: int = 12) -> list[int]:
         else:
             clusters.append([c])
     return [int(round(sum(cl) / len(cl))) for cl in clusters]
+
+
+# share of a table box's OCR text allowed to be missing from its cells before the page goes to vision
+_TABLE_TEXT_LOSS_LIMIT = 0.10
+
+
+def _alnum(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def table_text_loss(tables: list[ExtractedTable], table_boxes: list[BBox], ocr_items: list[Any]) -> float:
+    """Worst share (by characters) of a table box's OCR text that is in none of that table's cells. Text inside
+    a table box is skipped by the prose step, so text the table reconstruction drops is otherwise lost silently."""
+    worst = 0.0
+    for table, box in zip(tables, table_boxes, strict=False):
+        cells = _alnum(" ".join(table.flattened_headers) + " " + " ".join(" ".join(r) for r in table.rows_json))
+        inside = [
+            _alnum(str(it[4])) for it in ocr_items
+            if box.x0 <= (it[0] + it[2]) / 2 <= box.x1 and box.y0 <= (it[1] + it[3]) / 2 <= box.y1
+        ]
+        total = sum(len(t) for t in inside)
+        if total:
+            worst = max(worst, sum(len(t) for t in inside if t and t not in cells) / total)
+    return worst
 
 
 class DoclingLocalExtractor:
@@ -230,6 +264,8 @@ class DoclingLocalExtractor:
                 tables.extend(b_tables)
                 table_boxes.extend(b_boxes)
 
+            text_loss = table_text_loss(tables, table_boxes, ocr_items) if tables else 0.0
+
             # 3. Remaining non-table OCR items -> headings, prose, footnotes
             non_table_items = [
                 item
@@ -310,7 +346,10 @@ class DoclingLocalExtractor:
             tables=tables,
             mean_confidence=round(mean_conf, 4),
             has_figure_or_chart=has_figure_or_chart,
-            raw_metadata={"unparsed_multicolumn_table": True} if unparsed_multicolumn else {},
+            raw_metadata={
+                **({"unparsed_multicolumn_table": True} if unparsed_multicolumn else {}),
+                **({"table_text_loss": round(text_loss, 3)} if text_loss >= _TABLE_TEXT_LOSS_LIMIT else {}),
+            },
         )
 
     @staticmethod

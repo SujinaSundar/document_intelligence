@@ -75,6 +75,9 @@ def post_gemini_generate_json(
     except json.JSONDecodeError:
         if finish_reason.lower() in {"length", "max_tokens"}:
             return {}, in_tok, out_tok, finish_reason
+        if not cleaned.strip() and finish_reason.upper() != "STOP":
+            # e.g. RECITATION: Gemini withheld the output; report that instead of an opaque JSON error
+            raise ValueError(f"Gemini returned no content ({model}): finishReason={finish_reason}") from None
         raise
 
     if not isinstance(parsed, dict):

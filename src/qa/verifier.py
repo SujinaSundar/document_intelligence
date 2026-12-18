@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Callable, Literal
@@ -23,12 +24,26 @@ from src.qa.calculator import (
     CalculationResult,
     execute_calculation_plan,
 )
-from src.qa.retriever import HybridRetriever, RetrievalResult
+from src.qa.retriever import HybridRetriever, RetrievalResult, merge_planned_retrievals
+from src.qa.table_checks import table_checks
 from src.qa.thread_resolver import ThreadResolution, ThreadResolver
 from src.security import PROMPT_INJECTION_GUARD_NOTICE, wrap_untrusted_evidence
 from src.telemetry import StageTimer, TelemetryLogger
 
 logger = logging.getLogger(__name__)
+
+# One extra search per place the answer needs, phrased the way the document labels it: a question that names
+# one side directly and the other only by paraphrase ("the exact financial-statement amounts") otherwise gets
+# all its slots filled by the side it names.
+_SEARCH_PLAN_PROMPT = (
+    "You plan document searches for a question about attached documents (e.g. an annual report). If answering needs "
+    "evidence from more than one place (e.g. a figure AND a financial statement, or two different tables), write one "
+    "short search query per place. Phrase each query with the titles and line-item labels such a document prints, "
+    "and when an item goes by several common names, include them all (e.g. 'Statement of Financial Position balance "
+    "sheet total assets'). If one place answers the whole question, return an empty list. At most 3 queries. Do not "
+    'answer the question.\nReturn JSON: {"queries": [str]}\nQuestion: '
+)
+_MAX_PLANNED_SEARCHES = 3
 
 
 class ReportedValue(BaseModel):
@@ -102,6 +117,49 @@ def _text_contains_verbatim(haystack: str, needle: str) -> bool:
     return False
 
 
+def _only_as_estimate(corpus: str, raw_text: str) -> bool:
+    """True when the number appears in the corpus only as a chart reading marked '~' (read off the scale,
+    not printed), and the answer did not mark it as an estimate itself."""
+    raw = raw_text.strip()
+    if raw.startswith("~"):
+        return False
+    num = re.sub(r"[,\s]", "", raw)
+    if not re.search(r"\d", num):
+        return False
+    hay = re.sub(r"(?<=\d),(?=\d)", "", corpus)
+    hits = [m.start() for m in re.finditer(rf"(?<![\d.]){re.escape(num)}(?![\d])", hay)]
+    return bool(hits) and all(re.search(r"~\s*$", hay[max(0, i - 3):i]) for i in hits)
+
+
+def _value_verbatim_in(corpus: str, raw_text: str) -> bool:
+    """Verbatim check that also accepts a word list ("A, B and C") when every item is verbatim in the corpus."""
+    if _text_contains_verbatim(corpus, raw_text):
+        return True
+    items = [i.strip(" .") for i in re.split(r",\s*(?:and\s+|or\s+)?|;\s*|\s+and\s+", raw_text)]
+    items = [i for i in items if i]
+    # numbers stay strict: only lists whose every item has a letter qualify
+    if len(items) < 2 or not all(re.search(r"[a-zA-Z]", i) for i in items):
+        return False
+    return all(_text_contains_verbatim(corpus, i) for i in items)
+
+
+def _page_margin_text(units: list[dict[str, Any]]) -> str:
+    """Text of a page's running header/footer units (top 6% / bottom 7% of the page), e.g. the report title."""
+    out: list[str] = []
+    for u in units:
+        box = u.get("bbox_json")
+        if not isinstance(box, dict):
+            continue
+        try:
+            scale = 1.0 if box.get("coord_space") == "norm_1000" else 1000.0 / float(box["height"])
+            y0, y1 = float(box["y0"]) * scale, float(box["y1"]) * scale
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            continue
+        if y1 <= 60.0 or y0 >= 930.0:
+            out.append(str(u.get("content_text") or ""))
+    return "\n".join(out)
+
+
 def _is_negative_raw(raw_text: str) -> bool:
     s = raw_text.strip()
     return s.startswith("-") or (s.startswith("(") and s.endswith(")"))
@@ -126,6 +184,8 @@ _MONTH_NAMES_RE = (
     r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?"
 )
 _ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+# chart axis style: 31-Mar-25 / 31-Mar-2025. shortcut: a 2-digit year is read as 20xx, fine for current reports
+_DMY_HYPHEN_RE = re.compile(rf"\b(\d{{1,2}})-({_MONTH_NAMES_RE})-(\d{{4}}|\d{{2}})\b", re.IGNORECASE)
 _DMY_NATURAL_RE = re.compile(
     rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_NAMES_RE}),?\s+(\d{{4}})\b",
     re.IGNORECASE,
@@ -170,6 +230,14 @@ def _extract_normalized_dates(text: str) -> tuple[set[str], set[str]]:
             if iso:
                 iso_dates.add(iso)
                 year_months.add(iso[:7])
+
+    for m in _DMY_HYPHEN_RE.finditer(text):
+        mon = _MONTH_MAP.get(m.group(2).lower())
+        year = int(m.group(3)) + (2000 if len(m.group(3)) == 2 else 0)
+        iso = _safe_iso_date(year, mon, int(m.group(1))) if mon else None
+        if iso:
+            iso_dates.add(iso)
+            year_months.add(iso[:7])
 
     for m in _MDY_NATURAL_RE.finditer(text):
         mon = _MONTH_MAP.get(m.group(1).lower())
@@ -276,6 +344,29 @@ def _unwrap_candidate_payload(raw_json: Any) -> Any:
     return current
 
 
+def _join_table_segments(markdowns: list[str]) -> str:
+    """Join page segments of one table; a continuation that repeats the header (+ separator) row drops it, so the
+    model reads one table instead of two (Financial.pdf p200->p201)."""
+    first = markdowns[0].splitlines() if markdowns else []
+    out = list(first)
+    for md in markdowns[1:]:
+        lines = md.splitlines()
+        if len(first) >= 2 and lines[:2] == first[:2]:
+            lines = lines[2:]
+        out.extend(lines)
+    return "\n".join(out)
+
+
+def _alias_friendly_schema(schema: Any) -> Any:
+    """Drop 'format: uuid' from a reply schema: the prompt names chunks by alias (C1, T2) and a constrained-decoding
+    model forced to write a UUID invents one. Aliases are mapped back to real chunk UUIDs before validation."""
+    if isinstance(schema, dict):
+        return {k: _alias_friendly_schema(v) for k, v in schema.items() if not (k == "format" and v == "uuid")}
+    if isinstance(schema, list):
+        return [_alias_friendly_schema(v) for v in schema]
+    return schema
+
+
 def _resolve_chunk_alias(value: Any, alias_map: dict[str, str]) -> Any:
     if not isinstance(value, str):
         return value
@@ -360,6 +451,15 @@ class AnswerVerifier:
                 checks=checks,
                 failures=failures,
             )
+
+        # A chunk a value or operand points to is cited even if the model left it out of cited_chunk_ids;
+        # it then goes through the same existence, scope and verbatim checks as every other cited chunk.
+        value_cids = [rv.chunk_id for rv in candidate.reported_values]
+        if candidate.calculation_plan is not None:
+            value_cids += [op.source_chunk_id for op in candidate.calculation_plan.operands if op.source_chunk_id]
+        all_cited = list(dict.fromkeys([*candidate.cited_chunk_ids, *value_cids]))
+        if len(all_cited) != len(candidate.cited_chunk_ids):
+            candidate = candidate.model_copy(update={"cited_chunk_ids": all_cited})
 
         # 1. Chunk existence in PostgreSQL (resolving any cited footnote/unit UUIDs to their containing chunks)
         cited_strs = [str(cid) for cid in dict.fromkeys(candidate.cited_chunk_ids)]
@@ -501,6 +601,26 @@ class AnswerVerifier:
                 parts.append(att)
             return "\n".join(parts)
 
+        margin_by_page: dict[tuple[str, int], str] = {}
+
+        def _page_margin(cid_str: str) -> str:
+            r = db_chunks.get(cid_str)
+            if not r or r.get("source_id") is None or r.get("physical_page_num") is None:
+                return ""
+            key = (str(r["source_id"]), int(r["physical_page_num"]))
+            if key not in margin_by_page:
+                unit_rows = conn.execute(
+                    """
+                    SELECT eu.content_text, eu.bbox_json
+                    FROM extracted_units eu
+                    JOIN extraction_runs er ON er.run_id = eu.extraction_run_id
+                    WHERE eu.source_id = %s AND eu.physical_page_num = %s AND er.is_current = TRUE
+                    """,
+                    key,
+                ).fetchall()
+                margin_by_page[key] = _page_margin_text([dict(u) for u in unit_rows])
+            return margin_by_page[key]
+
         # 2. Verbatim value fidelity & sign/entity/period alignment
         for rv in candidate.reported_values:
             cid_str = str(rv.chunk_id)
@@ -509,15 +629,20 @@ class AnswerVerifier:
                 failures.append(f"reported_value_missing_chunk:{rv.label}:{cid_str}")
                 continue
             corpus = _chunk_corpus(cid_str)
-            if not _text_contains_verbatim(corpus, rv.raw_text):
+            if not _value_verbatim_in(corpus, rv.raw_text):
                 checks["verbatim_value_fidelity"] = False
                 failures.append(f"reported_value_not_verbatim:{rv.label}={rv.raw_text}")
+                continue
+            if _only_as_estimate(corpus, rv.raw_text):
+                checks["verbatim_value_fidelity"] = False
+                failures.append(f"estimated_chart_value:{rv.label}={rv.raw_text}")
                 continue
             # Sign check: if negative reported, source must contain negative/parenthesized form
             if _is_negative_raw(rv.raw_text) and "-" not in corpus and "(" not in corpus:
                 checks["constraint_and_context_alignment"] = False
                 failures.append(f"sign_mismatch:{rv.label}={rv.raw_text}")
-            if rv.entity and not _entity_matches_corpus(corpus, rv.entity):
+            # entity may sit only in the page's running header/footer (e.g. the report title)
+            if rv.entity and not _entity_matches_corpus(corpus + "\n" + _page_margin(cid_str), rv.entity):
                 checks["constraint_and_context_alignment"] = False
                 failures.append(f"entity_mismatch:{rv.entity}_not_in_{cid_str}")
             if rv.period and not _period_matches_corpus(corpus, rv.period):
@@ -645,6 +770,15 @@ _QA_PROMPT = (
     "Answer the question strictly from the provided retrieved chunks (labeled with short aliases [C1], [C2], ...), "
     "parent tables, footnotes, and active thread constraints. Do NOT invent or extrapolate numbers. "
     "Use the short alias (e.g. 'C1', '[C1]') or exact UUID for chunk_id, source_chunk_id, and cited_chunk_ids. "
+    "Parent tables are labeled [T1], [T2], ...; cite a value read from a table by its T alias. A table listed with "
+    "several physical_page_nums continues across those pages: treat all its rows as one table. "
+    "When a value appears both in a chunk's prose and in a parent table, cite the table's T alias for it: tables "
+    "carry the explicit period and unit headers. "
+    "Each reported_values item is a number, amount, percentage or date printed in its cited chunk, with raw_text "
+    "copied exactly; a name, title or description (e.g. a key audit matter) is never a reported value: state it in "
+    "answer_text only. Set a value's 'entity' and 'period' only to text printed in that same cited chunk or its "
+    "table's title and headers; when that chunk does not print it, set it to null, never take it from another "
+    "chunk, from the question or from your own knowledge. "
     "Output strict JSON matching CandidateAnswer: "
     "{'question_text': str, 'answer_text': str, 'is_supported': bool, "
     "'reported_values': [{'label': str, 'raw_text': str, 'unit': str|null, "
@@ -654,6 +788,12 @@ _QA_PROMPT = (
     "'expected_unit': str|null, 'operation_kind': 'arithmetic|percentage|ratio|custom', "
     "'precision': int|null} | null, "
     "'cited_chunk_ids': ['C1|uuid']}. "
+    "'table_checks', when present, lists arithmetic the system computed from the parent tables: totals that do "
+    "not add up, balances that do not roll forward, one item with different amounts in different tables. When the "
+    "question asks to reconcile figures or identify discrepancies, address each relevant check in answer_text, "
+    "citing its T aliases, and say which are explained (e.g. different scope) and which are not; a check can also "
+    "come from a cell the extraction misread, so call it a discrepancy in the figures as shown. Its computed sums "
+    "are printed in no chunk: never put them in reported_values or calculation operands. "
     "If evidence is missing or conflicting, set is_supported=false and cited_chunk_ids=[]."
 )
 
@@ -666,6 +806,58 @@ _QUESTION_STOPWORDS = {
     "find", "report", "tell", "give", "much", "many",
 }
 _MONEY_VAL_RE = re.compile(r"[-+]?\$?\d[\d,]*(?:\.\d+)?%?")
+
+
+_LABEL_FAILURE = re.compile(r"^(period|entity)_mismatch:(.*)_not_in_([0-9a-fA-F-]{36})$")
+_SOURCE_FAILURE = re.compile(r"^(reported_value|operand)_not_verbatim:(.*)$")
+
+
+def _label_correction(candidate: CandidateAnswer, failures: list[str], alias_map: dict[str, str]) -> str | None:
+    """A note asking the model to fix what a correction can fix: a period/entity label its cited source does not
+    print, or a value its cited source does not print verbatim (cite one that does, or drop it). None when any other
+    check failed: a correction cannot supply missing evidence or repair arithmetic. The corrected answer is checked
+    by the same verifier, so a value no source prints still fails."""
+    if not failures:
+        return None
+    alias_of: dict[str, str] = {}
+    for alias, cid in alias_map.items():
+        if re.fullmatch(r"[CT]\d+", alias):
+            alias_of.setdefault(cid, alias)
+    lines: list[str] = []
+    for f in dict.fromkeys(failures):
+        if m := _LABEL_FAILURE.match(f):
+            kind, label_text, cid = m.groups()
+            hits = [rv for rv in candidate.reported_values if str(rv.chunk_id) == cid and getattr(rv, kind) == label_text]
+            lines += [f"- '{rv.label}' = {rv.raw_text} cites [{alias_of.get(cid, cid)}], which does not print the "
+                      f"{kind} '{label_text}'." for rv in hits]
+        elif m := _SOURCE_FAILURE.match(f):
+            where, key = m.groups()
+            if where == "reported_value":
+                hits_src = [(rv.label, rv.raw_text, str(rv.chunk_id)) for rv in candidate.reported_values
+                            if f"{rv.label}={rv.raw_text}" == key]
+            else:
+                ops = candidate.calculation_plan.operands if candidate.calculation_plan else []
+                hits_src = [(op.name, op.raw_text, str(op.source_chunk_id)) for op in ops
+                            if f"{op.name}={op.raw_text}" == key]
+            lines += [f"- '{name}' = {raw} cites [{alias_of.get(cid, cid)}], which does not print '{raw}' "
+                      "verbatim." for name, raw, cid in hits_src]
+            if not hits_src:
+                return None
+        else:
+            return None
+    if not lines:
+        return None
+    previous = json.dumps(candidate.model_dump(mode="json"))
+    for cid, alias in alias_of.items():
+        previous = previous.replace(cid, alias)
+    return (
+        "\n\nCORRECTION: the checker rejected your previous answer only because of these citations:\n"
+        + "\n".join(dict.fromkeys(lines)) + "\n"
+        "Return the complete corrected CandidateAnswer JSON. For a label, set it to text printed in its cited chunk "
+        "or table headers, or to null. For a value, cite the chunk or table that prints it exactly (copy raw_text "
+        "as printed there), or remove the value and its mention. Never change a value to one no source prints. Keep "
+        "everything else as it was.\nPREVIOUS ANSWER:\n" + previous
+    )
 
 
 def _strip_question_sentences(text: str) -> str:
@@ -844,12 +1036,12 @@ class QAPipeline:
         )
 
         # 2. Hybrid retrieval filtered by active constraints + parent table/footnote expansion
-        retrieval = self.retriever.retrieve(
+        retrieval = self.retrieve_for_question(
             conn,
             question_text,
             thread_id=resolved_tid or res.thread_id,
             source_id=source_id,
-            active_constraints=res.active_constraints,
+            resolution=res,
         )
 
         # 3. Synthesize CandidateAnswer (custom hook -> AI -> deterministic extractive fallback)
@@ -871,10 +1063,108 @@ class QAPipeline:
             origin=origin,
         )
 
+        # 5. Rejected only for citations (a label or value its cited source does not print): one correction round,
+        # checked by the same verifier; the first answer stands unless the corrected one passes.
+        correction = (
+            None if self._custom_synthesizer is not None or verified.status == "VERIFIED"
+            else _label_correction(candidate, verified.verifier_checks.failure_reasons,
+                                   self._build_chunk_alias_map(retrieval))
+        )
+        if correction:
+            corrected = self._synthesize(question_text, retrieval, res, source_id=source_id, conn=conn,
+                                         correction=correction)
+            reverified = self.verifier.verify(
+                conn, corrected, thread_id=resolved_tid or res.thread_id, source_id=source_id,
+                resolution=res, origin=origin,
+            )
+            if reverified.status == "VERIFIED":
+                verified = reverified
+
         if persist and (source_id is not None or resolved_tid is not None):
             persist_answer(conn, verified)
 
         return verified
+
+    def retrieve_for_question(
+        self,
+        conn: psycopg.Connection,
+        question_text: str,
+        *,
+        thread_id: UUID | None,
+        source_id: UUID | None,
+        resolution: ThreadResolution,
+    ) -> RetrievalResult:
+        """The question's own retrieval, plus the top new chunks of one search per extra place it needs."""
+        def _search(q: str) -> RetrievalResult:
+            return self.retriever.retrieve(
+                conn, q, thread_id=thread_id, source_id=source_id, active_constraints=resolution.active_constraints
+            )
+
+        base = _search(question_text)
+        planned = self._plan_searches(question_text, source_id=source_id, conn=conn)
+        if not planned:
+            return base
+        merged = merge_planned_retrievals(base, [_search(q) for q in planned])
+        # follow references ("Note 10", "Annex C") of chunks only a planned search brought in
+        return self.retriever.add_referenced_tables(conn, question_text, merged)
+
+    def _plan_searches(self, question_text: str, *, source_id: UUID | None, conn: psycopg.Connection) -> list[str]:
+        """Extra searches the question needs: Gemini when configured, else local Ollama (as for synthesis)."""
+        if self._custom_synthesizer:
+            return []
+        use_gemini = bool(not self.settings.local_only and self.settings.gemini_api_key.strip())
+        use_ollama = not use_gemini and (self.settings.local_only or self._http_client is not None)
+        if not (use_gemini or use_ollama):
+            return []
+        provider = "gemini" if use_gemini else "ollama"
+        model = self.settings.gemini_model if use_gemini else self.settings.ollama_vision_model
+        prompt = _SEARCH_PLAN_PROMPT + question_text
+        timer = StageTimer()
+        try:
+            with timer:
+                if use_gemini:
+                    raw, in_tok, out_tok, _ = post_gemini_generate_json(
+                        api_key=self.settings.gemini_api_key, model=model, parts=[{"text": prompt}],
+                        max_output_tokens=512, timeout=30.0, http_client=self._http_client,
+                    )
+                else:
+                    raw, in_tok, out_tok = self._call_ollama_plan(prompt, model=model)
+        except (httpx.HTTPError, ValueError) as exc:  # planning is an optional boost: fall back to one search
+            logger.warning("qa_search_plan failed via %s: %s", provider, exc)
+            return []
+        if self.telemetry is not None and conn is not None:
+            self.telemetry.log_call(
+                stage="qa_search_plan", provider=provider, model=model, source_id=source_id,
+                call_count=1, input_tokens=in_tok, output_tokens=out_tok, latency_ms=timer.latency_ms, conn=conn,
+            )
+        queries = raw.get("queries") if isinstance(raw, dict) else None
+        if not isinstance(queries, list):
+            return []
+        cleaned = [q.strip() for q in queries if isinstance(q, str) and q.strip() and q.strip() != question_text.strip()]
+        return list(dict.fromkeys(cleaned))[:_MAX_PLANNED_SEARCHES]
+
+    def _call_ollama_plan(self, prompt_text: str, *, model: str) -> tuple[dict[str, Any], int, int]:
+        body = {
+            "model": model,
+            "stream": False,
+            "format": {
+                "type": "object",
+                "properties": {"queries": {"type": "array", "items": {"type": "string"}}},
+                "required": ["queries"],
+            },
+            "options": {"temperature": 0.0, "num_ctx": self.settings.ollama_num_ctx, "num_predict": 256},
+            "messages": [{"role": "user", "content": prompt_text}],
+        }
+        client = self._http_client or httpx.Client(timeout=60.0)
+        try:
+            resp = client.post(f"{self.settings.ollama_base_url.rstrip('/')}/api/chat", json=body)
+            resp.raise_for_status()
+            data = resp.json()
+        finally:
+            if self._http_client is None:
+                client.close()
+        content = str((data.get("message") or {}).get("content") or "").strip()
+        return json.loads(content), int(data.get("prompt_eval_count", 0)), int(data.get("eval_count", 0))
 
     def answer_all_email_questions(
         self,
@@ -910,6 +1200,7 @@ class QAPipeline:
         *,
         source_id: UUID | None,
         conn: psycopg.Connection,
+        correction: str | None = None,
     ) -> CandidateAnswer:
         if self._custom_synthesizer is not None:
             return self._custom_synthesizer(question_text, retrieval, resolution)
@@ -927,6 +1218,7 @@ class QAPipeline:
                 model=self.settings.gemini_model,
                 source_id=source_id,
                 conn=conn,
+                correction=correction,
             )
             if ai_cand is not None:
                 return ai_cand
@@ -940,6 +1232,7 @@ class QAPipeline:
                 model=self.settings.ollama_vision_model,
                 source_id=source_id,
                 conn=conn,
+                correction=correction,
             )
             if ai_cand is not None:
                 return ai_cand
@@ -956,13 +1249,26 @@ class QAPipeline:
         model: str,
         source_id: UUID | None,
         conn: psycopg.Connection,
+        correction: str | None = None,
     ) -> CandidateAnswer | None:
         max_attempts = 1 + min(1, self.settings.vision_max_retries)  # max_retries=1
 
         alias_map = self._build_chunk_alias_map(retrieval)
-        prompt_text = self._build_bounded_prompt(question_text, retrieval, resolution)
+        if provider == "gemini":
+            budget = self.settings.gemini_qa_prompt_max_tokens
+        else:  # the local model's context holds the prompt and its reply
+            budget = max(2000, self.settings.ollama_num_ctx - self.settings.ollama_num_predict)
+        if correction:  # the correction note rides on the same prompt: make room for it (~3 chars per token)
+            budget = max(2000, budget - len(correction) // 3 - 50)
+        prompt_text = self._build_bounded_prompt(question_text, retrieval, resolution, max_prompt_tokens=budget)
+        if correction:
+            prompt_text += correction
 
         for attempt in range(max_attempts):
+            if attempt:  # a stalled or overloaded model: pause, then retry on the fallback model if one is set
+                time.sleep(self.settings.qa_retry_delay_seconds)
+                if provider == "gemini":
+                    model = self.settings.gemini_qa_fallback_model.strip() or model
             timer = StageTimer()
             in_tok = 0
             out_tok = 0
@@ -976,7 +1282,7 @@ class QAPipeline:
 
                 if self.telemetry is not None:
                     self.telemetry.log_call(
-                        stage="qa_synthesis",
+                        stage="qa_label_correction" if correction else "qa_synthesis",
                         provider=provider,
                         model=model,
                         source_id=source_id,
@@ -1007,8 +1313,31 @@ class QAPipeline:
         return None
 
     @staticmethod
-    def _build_chunk_alias_map(retrieval: RetrievalResult) -> dict[str, str]:
-        return {f"C{idx}": str(c.chunk_id) for idx, c in enumerate(retrieval.chunks, start=1)}
+    def _table_groups(retrieval: RetrievalResult) -> list[tuple[str, list[Any], str]]:
+        """One entry per logical table (split halves joined in page order): (alias, segments, citable chunk_id).
+        A table is citable through a retrieved chunk of any of its segments; the verifier's corpus for that
+        chunk already includes every sibling segment."""
+        groups: dict[str, list[Any]] = {}
+        for t in retrieval.parent_tables:
+            groups.setdefault(str(t.logical_table_id or t.table_id), []).append(t)
+        chunk_by_table = {str(c.parent_table_id): str(c.chunk_id) for c in reversed(retrieval.chunks) if c.parent_table_id}
+        out: list[tuple[str, list[Any], str]] = []
+        for segs in groups.values():
+            segs.sort(key=lambda t: (t.segment_order or 0, t.physical_page_num))
+            cid = next((chunk_by_table[str(t.table_id)] for t in segs if str(t.table_id) in chunk_by_table), "")
+            if not cid:  # pulled in by a cross-reference: cite one of the table's own stored chunks
+                cid = next((str(t.citable_chunk_id) for t in segs if t.citable_chunk_id), "")
+            out.append((f"T{len(out) + 1}", segs, cid))
+        return out
+
+    @classmethod
+    def _build_chunk_alias_map(cls, retrieval: RetrievalResult) -> dict[str, str]:
+        alias = {f"C{idx}": str(c.chunk_id) for idx, c in enumerate(retrieval.chunks, start=1)}
+        for name, segs, cid in cls._table_groups(retrieval):
+            if cid:
+                alias[name] = cid
+                alias.update({str(t.table_id).upper(): cid for t in segs})  # model may still echo a raw table id (keys are upper-cased on lookup)
+        return alias
 
     def _build_bounded_prompt(
         self,
@@ -1030,17 +1359,16 @@ class QAPipeline:
             }
             for idx, c in enumerate(retrieval.chunks, start=1)
         ]
-        # Compact parent tables: keep markdown_text without duplicating rows_json
+        # Compact parent tables, one entry per logical table (halves of a page-split table joined in order)
         table_dicts = [
             {
-                "table_id": str(t.table_id),
-                "source_id": str(t.source_id),
-                "physical_page_num": t.physical_page_num,
-                "table_title": t.table_title,
-                "detected_unit": t.detected_unit,
-                "markdown_text": t.markdown_text,
+                "alias": f"[{name}]",
+                "physical_page_nums": [t.physical_page_num for t in segs],
+                "table_title": next((t.table_title for t in segs if t.table_title), None),
+                "detected_unit": next((t.detected_unit for t in segs if t.detected_unit), None),
+                "markdown_text": _join_table_segments([t.markdown_text for t in segs]),
             }
-            for t in retrieval.parent_tables
+            for name, segs, _ in self._table_groups(retrieval)
         ]
         footnote_dicts = [f.model_dump(mode="json") for f in retrieval.footnotes]
         constraints_json = [c.model_dump(mode="json") for c in resolution.active_constraints]
@@ -1055,6 +1383,9 @@ class QAPipeline:
                 "parent_tables": table_dicts,
                 "footnotes": footnote_dicts,
             }
+            checks = table_checks(table_dicts)  # recomputed per render: a trimmed table takes its checks with it
+            if checks:
+                payload["table_checks"] = checks
             guard = (
                 f"{PROMPT_INJECTION_GUARD_NOTICE}\n\n"
                 if self.settings.enable_prompt_injection_delimiters
@@ -1077,7 +1408,52 @@ class QAPipeline:
         if _tok_len(prompt_text) <= max_prompt_tokens:
             return prompt_text
 
-        # First trim oversized parent-table markdown before dropping lower-ranked context
+        # A table ranks with its best retrieved chunk; one reached only through a sibling half ranks last.
+        n_chunks = len(retrieval.chunks)
+        table_rank: dict[int, int] = {}
+        group_of_table_id: dict[str, int] = {}
+        rank_of_chunk_id = {str(c.chunk_id): ci for ci, c in enumerate(retrieval.chunks)}
+        for gi, (_, segs, _) in enumerate(self._table_groups(retrieval)):
+            # a table pulled in by a cross-reference ranks with the chunk that refers to it
+            referrers = [rank_of_chunk_id[str(t.referenced_from_chunk_id)] for t in segs
+                         if str(t.referenced_from_chunk_id) in rank_of_chunk_id]
+            table_rank[id(table_dicts[gi])] = min(referrers, default=n_chunks)
+            for t in segs:
+                group_of_table_id[str(t.table_id)] = gi
+        chunk_group: dict[int, int] = {}
+        for ci, c in enumerate(retrieval.chunks):
+            gi = group_of_table_id.get(str(c.parent_table_id)) if c.parent_table_id else None
+            if gi is not None:
+                chunk_group[id(chunk_dicts[ci])] = gi
+                table_rank[id(table_dicts[gi])] = min(table_rank[id(table_dicts[gi])], ci)
+
+        def _drop(lst: list[dict[str, Any]], d: dict[str, Any]) -> str:
+            lst[:] = [x for x in lst if x is not d]
+            return _render()
+
+        # 1. A chunk holding rows of a table that is in the prompt only repeats them (keep its section heading).
+        for cd in list(reversed(chunk_dicts)):
+            if _tok_len(prompt_text) <= max_prompt_tokens:
+                break
+            if id(cd) in chunk_group and len(chunk_dicts) > 1:
+                td = table_dicts[chunk_group[id(cd)]]
+                first = str(cd["content_text"]).split("\n", 1)[0]
+                if first.startswith("[Section:") and not td.get("section"):
+                    td["section"] = first.strip("[]").removeprefix("Section:").strip()
+                prompt_text = _drop(chunk_dicts, cd)
+
+        while footnote_dicts and _tok_len(prompt_text) > max_prompt_tokens:
+            footnote_dicts.pop()
+            prompt_text = _render()
+
+        # 2. Drop the lowest-ranked chunk or table; on a tie the chunk goes before its own table.
+        while _tok_len(prompt_text) > max_prompt_tokens and len(chunk_dicts) + len(table_dicts) > 1:
+            ranked = [(table_rank[id(td)], 0, td, table_dicts) for td in table_dicts]
+            ranked += [(int(str(cd["chunk_id"])[1:]) - 1, 1, cd, chunk_dicts) for cd in chunk_dicts]
+            _, _, victim, lst = max(ranked, key=lambda r: (r[0], r[1]))
+            prompt_text = _drop(lst, victim)
+
+        # 3. Last resort: shorten oversized tables.
         for td in reversed(table_dicts):
             if _tok_len(prompt_text) <= max_prompt_tokens:
                 break
@@ -1085,14 +1461,6 @@ class QAPipeline:
             if len(md) > 600:
                 td["markdown_text"] = md[:600] + "\n... [truncated]"
                 prompt_text = _render()
-
-        while table_dicts and _tok_len(prompt_text) > max_prompt_tokens:
-            table_dicts.pop()
-            prompt_text = _render()
-
-        while footnote_dicts and _tok_len(prompt_text) > max_prompt_tokens:
-            footnote_dicts.pop()
-            prompt_text = _render()
 
         while len(chunk_dicts) > 1 and _tok_len(prompt_text) > max_prompt_tokens:
             chunk_dicts.pop()
@@ -1106,7 +1474,7 @@ class QAPipeline:
             model=model,
             parts=[{"text": prompt_text}],
             max_output_tokens=4096,
-            timeout=30.0,
+            timeout=60.0,  # most answers take ~3s, but slow spells push some past 30s
             http_client=self._http_client,
         )
 
@@ -1115,11 +1483,16 @@ class QAPipeline:
         body = {
             "model": model,
             "stream": False,
-            "format": CandidateAnswer.model_json_schema(),
-            "options": {"temperature": 0.0},
+            "format": _alias_friendly_schema(CandidateAnswer.model_json_schema()),
+            "options": {
+                "temperature": 0.0,
+                "num_ctx": self.settings.ollama_num_ctx,
+                "num_predict": self.settings.ollama_num_predict,
+            },
             "messages": [{"role": "user", "content": prompt_text}],
         }
-        client = self._http_client or httpx.Client(timeout=30.0)
+        # a local model writes long analytical answers slowly, and its server may queue requests one at a time
+        client = self._http_client or httpx.Client(timeout=180.0)
         close_client = self._http_client is None
         try:
             resp = client.post(url, json=body)

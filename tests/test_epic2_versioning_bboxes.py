@@ -271,3 +271,68 @@ def test_epic2_versioning_findings_bboxes_and_rollback(tmp_path: Path) -> None:
         with get_connection(cfg) as cleanup_conn:
             cleanup_conn.execute("DELETE FROM threads WHERE thread_id = %s", (str(thread_id),))
             cleanup_conn.commit()
+
+
+def test_failing_vision_reread_does_not_replace_a_passing_vision_read(tmp_path: Path) -> None:
+    cfg = _make_settings(tmp_path)
+    with get_connection(cfg) as setup_conn:
+        apply_schema(setup_conn, cfg)
+    thread_id, source_id = uuid4(), uuid4()
+
+    def routed(tool: str, passed: bool, text: str, cov: float) -> RoutedPageResult:
+        ex = tool.rsplit("->", 1)[-1]
+        unit = ExtractedUnit(unit_type="text", content_text=text, confidence=0.95, extractor=ex,
+                             bbox_json=BBox(x0=100, y0=80, x1=800, y1=150, coord_space="image_px", width=1000, height=1200))
+        return RoutedPageResult(
+            physical_page_num=1, selected_tool=tool, escalated_to_vlm="vision_llm" in tool,
+            status=("escalated" if "vision_llm" in tool else "completed") if passed else "partially_completed",
+            completeness=CompletenessReport(passed=passed, needs_escalation=not passed,
+                                            reasons=[] if passed else ["incomplete_bbox_coverage"], ink_coverage_ratio=0.1,
+                                            extracted_bbox_coverage=cov, extracted_chars=len(text), mean_confidence=0.95),
+            extraction=PageExtractionResult(physical_page_num=1, extractor=ex, extractor_version="v", units=[unit]))
+
+    with get_connection(cfg) as conn:
+        conn.execute("INSERT INTO threads (thread_id, thread_key, subject) VALUES (%s, %s, 'keep better read')",
+                     (str(thread_id), f"keep-{thread_id}"))
+        conn.execute(
+            """INSERT INTO sources (source_id, thread_id, email_filename, subject, attachment_filename, raw_bytes_path,
+                   sha256, byte_size, physical_page_count, status)
+               VALUES (%s, %s, 'k.eml', 'k', 'k.pdf', 'in_mem', %s, 1, 1, 'clean')""",
+            (str(source_id), str(thread_id), uuid4().hex * 2))
+        conn.execute(
+            """INSERT INTO page_manifest (source_id, physical_page_num, page_type, native_text_chars, vector_drawing_count,
+                   embedded_image_area_ratio, text_column_count, orientation_angle, mixed_native_image, has_table_signals, status)
+               VALUES (%s, 1, 'scanned', 0, 0, 0, 1, 0, FALSE, FALSE, 'pending')""", (str(source_id),))
+
+        good = ExtractionRouter._persist_page_result(conn, source_id, routed("docling_table->vision_llm", True, "all of it", 0.9))
+        worse = ExtractionRouter._persist_page_result(conn, source_id, routed("docling_table->vision_llm", False, "less", 0.36))
+        cur = conn.execute("SELECT run_id FROM extraction_runs WHERE source_id=%s AND is_current", (str(source_id),)).fetchone()
+        assert str(cur["run_id"]) == str(good)
+        kept = conn.execute("SELECT is_current, notes FROM extraction_runs WHERE run_id=%s", (str(worse),)).fetchone()
+        assert kept["is_current"] is False and "kept current run" in kept["notes"]
+        pm = conn.execute("SELECT status, current_run_id FROM page_manifest WHERE source_id=%s", (str(source_id),)).fetchone()
+        assert pm["status"] == "escalated" and str(pm["current_run_id"]) == str(good)
+        assert conn.execute("SELECT count(*) n FROM validation_findings WHERE run_id=%s", (str(worse),)).fetchone()["n"] == 0
+
+        # vision unavailable: the failing OCR fallback does not replace the vision read either
+        fallback = ExtractionRouter._persist_page_result(conn, source_id, routed("docling_table", False, "ocr", 0.5))
+        cur = conn.execute("SELECT run_id FROM extraction_runs WHERE source_id=%s AND is_current", (str(source_id),)).fetchone()
+        assert str(cur["run_id"]) == str(good) != str(fallback)
+
+        # a stored vision 'pass' whose table totals do not add up is stale: a new failing vision read replaces it
+        conn.execute(
+            """INSERT INTO structured_tables (source_id, physical_page_num, table_title, flattened_headers, rows_json,
+                   markdown_text, row_count, col_count, extraction_run_id)
+               VALUES (%s, 1, 'T', '["Row","A","B"]', '[["x","1","4"],["y","2","5"],["Total","9","9"]]', '', 3, 3, %s)""",
+            (str(source_id), str(good)))
+        regood = ExtractionRouter._persist_page_result(conn, source_id, routed("docling_table->vision_llm", False, "new", 0.4))
+        cur = conn.execute("SELECT run_id FROM extraction_runs WHERE source_id=%s AND is_current", (str(source_id),)).fetchone()
+        assert str(cur["run_id"]) == str(regood)
+        good = regood
+
+        # a passing OCR read is replaced: the router only escalates when that read fails today's checks
+        conn.execute("UPDATE extraction_runs SET selected_tool='docling_table' WHERE run_id=%s", (str(good),))
+        newer = ExtractionRouter._persist_page_result(conn, source_id, routed("docling_table->vision_llm", False, "vlm", 0.4))
+        cur = conn.execute("SELECT run_id FROM extraction_runs WHERE source_id=%s AND is_current", (str(source_id),)).fetchone()
+        assert str(cur["run_id"]) == str(newer)
+        conn.rollback()

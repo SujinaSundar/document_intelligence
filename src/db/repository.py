@@ -20,6 +20,7 @@ from src.extraction.completeness import (
     detect_table_or_chart_anomalies,
     evaluate_page_completeness,
 )
+from src.extraction.extractors.docling_ext import MODE_FAST, MODE_TABLE
 from src.extraction.extractors.vision_llm import VisionLLMExtractor, VisionLLMUnavailableError
 from src.extraction.page_profiler import PageProfiler
 from src.extraction.router import (
@@ -27,8 +28,10 @@ from src.extraction.router import (
     ExtractionRouter,
     RoutedPageResult,
     auto_deskew_png,
+    align_vision_boxes_to_ocr, fill_vision_gaps_from_ocr,
 )
 from src.extraction.table_stitcher import StitchReport, stitch_source_tables
+from src.indexing.references import build_source_references
 from src.indexing.chunker import BGEChunker, ChunkRecord
 from src.indexing.embedder import BGEEmbedder
 from src.intake.email_parser import (
@@ -461,7 +464,7 @@ def index_source(
     units = conn.execute(
         """
         SELECT eu.unit_id, eu.physical_page_num, eu.unit_type, eu.heading_path,
-               eu.content_text, eu.bbox_json, eu.extraction_run_id
+               eu.content_text, eu.bbox_json, eu.extraction_run_id, eu.extractor
         FROM extracted_units eu
         LEFT JOIN extraction_runs er ON er.run_id = eu.extraction_run_id
         WHERE eu.source_id = %s
@@ -503,6 +506,7 @@ def index_source(
     )
     all_chunks = [*unit_chunks, *table_chunks]
     emb.index_chunks(conn, all_chunks, source_id=source_id, thread_id=thread_id, replace_existing=True)
+    build_source_references(conn, source_id)
     return all_chunks
 
 
@@ -1259,6 +1263,7 @@ def retry_needs_review_pages(
     still_needs_review: list[int] = []
     updated_chunks = 0
     made_live_vlm_call = False
+    ocr_router: ExtractionRouter | None = None
 
     doc = pymupdf.open(resolved_pdf)
     try:
@@ -1302,6 +1307,21 @@ def retry_needs_review_pages(
                     continue
 
             vlm_report = evaluate_page_completeness(vlm_result, png_bytes, cfg, profile=row)
+            prev_tool = str(row["selected_tool"] or "").strip()
+            base_tool = "" if not prev_tool or prev_tool.startswith("vision_llm") else prev_tool.split("->")[0]
+            vlm_tool = "vision_llm"
+            # keep the printed text the vision read left out (on every read: a skipped paragraph can still pass
+            # the coverage check): OCR lines where the vision read has no unit, table, word or number
+            ocr_router = ocr_router or ExtractionRouter(settings=cfg, telemetry=tel, vision_extractor=vision_ext)
+            ocr_result = ocr_router._extract_docling_cached(
+                png_bytes=png_bytes, png_hash=png_hash, physical_page_num=pnum, source_id=source_id,
+                mode=MODE_FAST if "docling_fast" in base_tool else MODE_TABLE,
+            )
+            vlm_result = align_vision_boxes_to_ocr(vlm_result, ocr_result, img_w, img_h)
+            filled = fill_vision_gaps_from_ocr(vlm_result, ocr_result, img_w, img_h)
+            if filled is not vlm_result:
+                vlm_result, vlm_tool = filled, "vision_llm+ocr_fill"
+                vlm_report = evaluate_page_completeness(vlm_result, png_bytes, cfg, profile=row)
             has_content = vlm_report.extracted_chars > 0 or len(vlm_result.tables) > 0
             if not vlm_report.passed and not has_content:
                 if commit_per_page:
@@ -1310,13 +1330,7 @@ def retry_needs_review_pages(
                 continue
 
             new_status = "escalated" if vlm_report.passed else "partially_completed"
-            prev_tool = str(row["selected_tool"] or "").strip()
-            if prev_tool.endswith("->vision_llm") or prev_tool == "vision_llm":
-                selected_tool = prev_tool
-            elif prev_tool:
-                selected_tool = f"{prev_tool}->vision_llm"
-            else:
-                selected_tool = "vision_llm"
+            selected_tool = f"{base_tool}->{vlm_tool}" if base_tool else vlm_tool
 
             routed = RoutedPageResult(
                 physical_page_num=pnum,
@@ -1339,7 +1353,7 @@ def retry_needs_review_pages(
             page_units = conn.execute(
                 """
                 SELECT eu.unit_id, eu.physical_page_num, eu.unit_type, eu.heading_path,
-                       eu.content_text, eu.bbox_json, eu.extraction_run_id
+                       eu.content_text, eu.bbox_json, eu.extraction_run_id, eu.extractor
                 FROM extracted_units eu
                 LEFT JOIN extraction_runs er ON er.run_id = eu.extraction_run_id
                 WHERE eu.source_id = %s AND eu.physical_page_num = %s
@@ -1386,6 +1400,7 @@ def retry_needs_review_pages(
                 thread_id=thread_id,
                 replace_existing=False,
             )
+            build_source_references(conn, source_id)  # the page's chunks (and their references) were replaced
             updated_chunks += len(inserted_ids)
             recovered_pages.append(pnum)
             if commit_per_page:
@@ -1521,7 +1536,7 @@ def rollback_page_extraction_run(
     page_units = conn.execute(
         """
         SELECT unit_id, physical_page_num, unit_type, heading_path,
-               content_text, bbox_json, extraction_run_id
+               content_text, bbox_json, extraction_run_id, extractor
         FROM extracted_units
         WHERE source_id = %s AND physical_page_num = %s AND extraction_run_id = %s
         ORDER BY unit_id
@@ -1568,6 +1583,7 @@ def rollback_page_extraction_run(
         thread_id=thread_id,
         replace_existing=False,
     )
+    build_source_references(conn, source_id)
     return {
         "source_id": str(source_id),
         "physical_page_num": physical_page_num,

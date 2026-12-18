@@ -363,3 +363,114 @@ def test_epic3_ambiguous_tables_never_auto_merged(tmp_path: Path) -> None:
         with get_connection(cfg) as cleanup_conn:
             cleanup_conn.execute("DELETE FROM threads WHERE thread_id = %s", (str(thread_id),))
             cleanup_conn.commit()
+
+
+def test_table_without_heading_above_inherits_previous_page_heading(tmp_path: Path) -> None:
+    """Financial.pdf p201: the credit-rating table sits at the top of the page, under 'Credit risk - Pool Re'
+    printed on p200. With no heading above it on its own page it got heading_path=None and could not be
+    found by topic. It must carry the last heading of the previous page."""
+    cfg = _make_settings(tmp_path)
+    pdf_bytes = b"%PDF-1.4\n% heading carry-over test\n%%EOF\n"
+    pdf_path = tmp_path / "carry.pdf"
+    pdf_path.write_bytes(pdf_bytes)
+    thread_id, source_id = uuid4(), uuid4()
+    with get_connection(cfg) as setup_conn:
+        apply_schema(setup_conn, cfg)
+
+    def box(y0: float, y1: float) -> BBox:
+        return BBox(x0=100, y0=y0, x1=900, y1=y1, coord_space="norm_1000", width=1000, height=1000)
+
+    def page(pnum: int, units: list[ExtractedUnit], headers: list[str], rows: list[list[str]], tbox: BBox) -> RoutedPageResult:
+        md = "| " + " | ".join(headers) + " |"
+        table = ExtractedTable(flattened_headers=headers, rows_json=rows, markdown_text=md, row_count=len(rows),
+                               col_count=len(headers), bbox_json=tbox, confidence=0.95, extractor="vision_llm")
+        return RoutedPageResult(
+            physical_page_num=pnum, selected_tool="vision_llm", escalated_to_vlm=True, status="completed",
+            completeness=CompletenessReport(passed=True, needs_escalation=False, mean_confidence=0.95),
+            extraction=PageExtractionResult(physical_page_num=pnum, extractor="vision_llm", extractor_version="v",
+                                            units=units, tables=[table], mean_confidence=0.95))
+
+    with get_connection(cfg) as conn:
+        conn.execute("INSERT INTO threads (thread_id, thread_key, subject) VALUES (%s, %s, %s)",
+                     (str(thread_id), f"carry-{thread_id}", "carry"))
+        conn.execute(
+            """INSERT INTO sources (source_id, thread_id, email_filename, subject, attachment_filename,
+                   raw_bytes_path, sha256, byte_size, physical_page_count, status)
+               VALUES (%s, %s, 'c.eml', 'c', 'c.pdf', %s, %s, %s, 2, 'clean')""",
+            (str(source_id), str(thread_id), str(pdf_path), hashlib.sha256(pdf_bytes).hexdigest(), len(pdf_bytes)))
+        for pnum in (1, 2):
+            conn.execute(
+                """INSERT INTO page_manifest (source_id, physical_page_num, page_type, native_text_chars, vector_drawing_count,
+                       embedded_image_area_ratio, text_column_count, orientation_angle, mixed_native_image, has_table_signals, status)
+                   VALUES (%s, %s, 'scanned', 0, 10, 0.1, 1, 0, FALSE, TRUE, 'pending')""", (str(source_id), pnum))
+        p1_units = [
+            ExtractedUnit(unit_type="heading", content_text="Currency risk - Pool Re", bbox_json=box(100, 115), confidence=0.95, extractor="vision_llm"),
+            ExtractedUnit(unit_type="heading", content_text="Credit risk - Pool Re", bbox_json=box(500, 515), confidence=0.95, extractor="vision_llm"),
+            ExtractedUnit(unit_type="text", content_text="The total exposure to credit risk was 6,583m.", bbox_json=box(520, 560), confidence=0.95, extractor="vision_llm"),
+        ]
+        ExtractionRouter._persist_page_result(conn, source_id, page(1, p1_units, ["In m", "2025", "2024"], [["Cash", "42", "46"]], box(600, 800)))
+        ExtractionRouter._persist_page_result(conn, source_id, page(
+            2, [ExtractedUnit(unit_type="text", content_text="Single counterparty exposure was 1.38%.", bbox_json=box(400, 430), confidence=0.95, extractor="vision_llm")],
+            ["In m", "2025", "2025 %", "2024", "2024 %"], [["AAA", "940", "14%", "1,152", "18%"]], box(60, 350)))
+        stitch_source_tables(conn, source_id)
+        conn.commit()
+        row = conn.execute(
+            """SELECT ts.inherited_heading_path FROM structured_tables st JOIN table_segments ts ON ts.table_id = st.table_id
+               WHERE st.source_id = %s AND st.physical_page_num = 2""", (str(source_id),)).fetchone()
+    close_pools()
+    assert row is not None and "Credit risk - Pool Re" in (row["inherited_heading_path"] or "")
+
+
+def _stitch_table(page: int, headers: list[str], rows: list[list[str]], y0: float, y1: float, unit: str | None = None,
+                  title: str | None = None) -> dict:
+    return {"table_id": uuid4(), "physical_page_num": page, "flattened_headers": headers, "rows_json": rows,
+            "detected_unit": unit, "table_title": title, "col_count": len(headers),
+            "bbox_json": {"x0": 80, "y0": y0, "x1": 900, "y1": y1, "coord_space": "image_px", "width": 1000, "height": 1000}}
+
+
+def _unit(text: str, y0: float, y1: float, unit_type: str = "text") -> dict:
+    return {"content_text": text, "unit_type": unit_type,
+            "bbox_json": {"x0": 80, "y0": y0, "x1": 900, "y1": y1, "coord_space": "image_px", "width": 1000, "height": 1000}}
+
+
+def test_subtotal_at_page_foot_links_only_when_nothing_starts_a_new_table() -> None:
+    """A section subtotal at a page foot ('Total Resource DEL') does not end a table that the next page continues with
+    the same headers and nothing in between; a note heading in the next page's top margin still separates them,
+    while a running header repeated on many pages does not."""
+    from src.extraction.table_stitcher import running_margin_texts
+
+    headers = ["In £m", "2023-24", "2024-25"]
+    prev = _stitch_table(1, headers, [["Resource DEL", "", ""], ["Core Treasury", "231", "247"],
+                                      ["Total Resource DEL", "340", "427"]], 600, 860, unit="£m")
+    nxt = _stitch_table(2, headers, [["Resource AME", "", ""], ["Provisions", "(193)", "-"],
+                                     ["Total Resource AME", "34,606", "40,628"]], 50, 400, unit="£m")
+    running = _unit("Annexes", 18, 34, "heading")
+    pages = {p: [_unit("Annexes", 18, 34, "heading")] for p in range(1, 5)}
+    texts = running_margin_texts(pages)
+    assert texts == frozenset({"annexes"})
+
+    linked = assess_table_continuation(prev, nxt, [], [running], running_texts=texts)
+    assert linked.decision == "auto_link" and "subtotal_at_page_foot" in linked.reasons
+
+    note_heading = _unit("9. Trade and other payables", 20, 40, "heading")
+    separate = assess_table_continuation(prev, nxt, [], [running, note_heading], running_texts=texts,
+                                         prev_heading="8. Cash", next_heading="9. Trade and other payables")
+    assert separate.decision == "separate" and "prev_ended_with_total" in separate.reasons
+
+    retitled = assess_table_continuation({**prev, "table_title": "Resource"}, {**nxt, "table_title": "Capital"}, [],
+                                         [running], running_texts=texts)
+    assert retitled.decision != "auto_link"
+
+
+def test_unit_change_between_row_blocks_does_not_split_a_table() -> None:
+    """A table with a unit per row block (MWh / tonnes / £'000) keeps going on the next page with another block."""
+    years = ["2017-18", "2021-22", "2022-23", "2023-24", "2024-25"]
+    prev = _stitch_table(1, ["Unit / Category", *years], [["Gas", "36", "15", "76", "79", "84"]], 500, 860,
+                         unit="mwh / tonnes co2e")
+    nxt = _stitch_table(2, ["£'000", *years], [["Total related energy use", "1,183", "785", "967", "990", "986"]], 50, 200,
+                        unit="£'000")
+    a = assess_table_continuation(prev, nxt, [], [_unit("Annexes", 18, 34)], running_texts=frozenset({"annexes"}))
+    assert a.decision == "auto_link" and any(r.startswith("unit_per_block") for r in a.reasons)
+    single_unit = assess_table_continuation({**prev, "detected_unit": "mwh"}, nxt, [], [_unit("Annexes", 18, 34)],
+                                            running_texts=frozenset({"annexes"}))
+    assert single_unit.decision != "auto_link"

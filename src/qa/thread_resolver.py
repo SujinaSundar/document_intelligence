@@ -544,7 +544,11 @@ class ThreadResolver:
             "model": model,
             "stream": False,
             "format": ThreadResolution.model_json_schema(),
-            "options": {"temperature": 0.0},
+            "options": {
+                "temperature": 0.0,
+                "num_ctx": self.settings.ollama_num_ctx,
+                "num_predict": self.settings.ollama_num_predict,
+            },
             "messages": [{"role": "user", "content": f"{_THREAD_PROMPT}\n\n{guard}THREAD:\n{wrapped}"}],
         }
         client = self._http_client or httpx.Client(timeout=60.0)

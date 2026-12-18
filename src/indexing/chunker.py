@@ -77,16 +77,31 @@ def _trim_to_max_tokens(
 ) -> str:
     """Guarantee count_tokens(text) <= max_tokens even after BPE/WordPiece re-tokenization."""
     tok = get_bge_tokenizer(model_name)
-    ids = tok.encode(text, add_special_tokens=False).ids
+    offsets = tok.encode(text, add_special_tokens=False).offsets
     # Reserve 2 tokens for [CLS]/[SEP]
-    budget = max(1, max_tokens - 2)
-    if len(ids) > budget:
-        ids = ids[:budget]
-    candidate = tok.decode(ids, skip_special_tokens=True).strip()
-    while candidate and count_tokens(candidate, model_name) > max_tokens and len(ids) > 1:
-        ids = ids[: max(1, len(ids) - 4)]
-        candidate = tok.decode(ids, skip_special_tokens=True).strip()
+    n = min(len(offsets), max(1, max_tokens - 2))
+    # Slice the original text by character offsets: decoding the uncased WordPiece ids would
+    # lower-case it and re-space punctuation ("HM Treasury's 1.7%" -> "hm treasury ' s 1. 7 %").
+    candidate = text[: offsets[n - 1][1]].strip() if n else ""
+    while candidate and count_tokens(candidate, model_name) > max_tokens and n > 1:
+        n = max(1, n - 4)
+        candidate = text[: offsets[n - 1][1]].strip()
     return candidate
+
+
+_FIGURE_PERIOD_LINE = "Values without a period are for "
+
+
+def split_figure_text(text: str, *, max_tokens: int, overlap_tokens: int, prefix: str, model_name: str) -> list[str]:
+    """Split a figure's text like prose, repeating its period line in every piece so each chunk keeps it."""
+    lines = text.splitlines()
+    period_lines = [ln for ln in lines if ln.startswith(_FIGURE_PERIOD_LINE)]
+    if period_lines:
+        prefix = f"{prefix}{period_lines[0]}\n"
+        text = "\n".join(ln for ln in lines if ln != period_lines[0])
+    return split_text_token_safe(
+        text, max_tokens=max_tokens, overlap_tokens=overlap_tokens, prefix=prefix, model_name=model_name
+    )
 
 
 def split_text_token_safe(
@@ -113,20 +128,27 @@ def split_text_token_safe(
     safe_overlap = min(max(0, overlap_tokens), body_budget // 2)
 
     # First try splitting by paragraph/sentence boundaries, falling back to token-ID windows
-    body_ids = tok.encode(cleaned, add_special_tokens=False).ids
+    offsets = tok.encode(cleaned, add_special_tokens=False).offsets
     step = max(1, body_budget - safe_overlap)
 
     chunks: list[str] = []
     start = 0
-    while start < len(body_ids):
-        end = min(len(body_ids), start + body_budget)
-        window_text = tok.decode(body_ids[start:end], skip_special_tokens=True).strip()
+    while start < len(offsets):
+        end = min(len(offsets), start + body_budget)
+        # verbatim slice of the source text (see _trim_to_max_tokens), widened/narrowed to whole words
+        a, b = offsets[start][0], offsets[end - 1][1]
+        while a > 0 and not cleaned[a - 1].isspace():
+            a -= 1
+        if end < len(offsets) and b < len(cleaned) and not cleaned[b].isspace():
+            cut = cleaned.rfind(" ", a, b), cleaned.rfind("\n", a, b)
+            b = max(cut) if max(cut) > a else b
+        window_text = cleaned[a:b].strip()
         piece = f"{prefix}{window_text}".strip() if prefix else window_text
         if count_tokens(piece, model_name) > max_tokens:
             piece = _trim_to_max_tokens(piece, max_tokens, model_name)
         if piece:
             chunks.append(piece)
-        if end >= len(body_ids):
+        if end >= len(offsets):
             break
         start += step
 
@@ -168,6 +190,149 @@ def _norm_bbox_coords(bbox: Any) -> tuple[float, float, float, float] | None:
     return nx0, ny0, nx1, ny1
 
 
+
+# these extractors label each line with the last heading met going row by row across the whole page, which
+# crosses columns; the chunker recomputes their sections in reading order (vision-model sections are kept)
+_ROW_ORDER_SECTION_EXTRACTORS = ("docling", "pymupdf", "strip_ocr")
+
+
+def _continues_sentence(text: str) -> bool:
+    """A 'heading' starting in lowercase is a body line the extractor mistyped (or a title's wrapped tail).
+    A leading 'l' before a consonant is OCR's reading of a capital I ('ldentifying')."""
+    return text[:1].islower() and not re.match(r"l[b-df-hj-km-np-tv-xz]", text)
+
+
+def _heading_blocks(units: list[dict[str, Any]]) -> dict[int, str]:
+    """Join a heading split over stacked lines (same left edge, no gap; a short line between two such heading
+    lines counts too) into one title. Returns {index of each line in a block: the joined title}."""
+    def box(i: int):
+        return _norm_bbox_coords(units[i].get("bbox_json"))
+
+    def stacked(i: int, j: int) -> bool:
+        a, b = box(i), box(j)
+        return a is not None and b is not None and abs(a[0] - b[0]) < 0.01 and -0.002 <= b[1] - a[3] < 0.012
+
+    def is_heading(i: int) -> bool:
+        return str(units[i].get("unit_type") or "").lower() == "heading"
+
+    def text(i: int) -> str:
+        return re.sub(r"\s+", " ", str(units[i].get("content_text") or "")).strip()
+
+    def title_line_above(i: int) -> bool:
+        # first line of a wrapped title typed as body text: short, no closing punctuation, set flush on top
+        # of the heading in (nearly) the heading's type size; a paragraph's last line is smaller than a heading
+        a, b = box(i - 1), box(i)
+        t = text(i - 1)
+        return (i > 0 and not is_heading(i - 1) and a is not None and b is not None and 0 < len(t) <= 40
+                and t[-1] not in ".,;:" and stacked(i - 1, i) and 0.8 <= (a[3] - a[1]) / max(b[3] - b[1], 1e-6) <= 1.25
+                and not (i >= 2 and not is_heading(i - 2) and stacked(i - 2, i - 1)))  # a title starts after a gap
+
+    out: dict[int, str] = {}
+    i, n = 0, len(units)
+    while i < n:
+        if not is_heading(i) or (_continues_sentence(text(i)) and not title_line_above(i)):
+            i += 1
+            continue
+        block, j = ([i - 1, i] if title_line_above(i) else [i]), i + 1
+        while j < n:
+            if is_heading(j) and stacked(block[-1], j):
+                block.append(j)
+                j += 1
+            elif (j + 1 < n and is_heading(j + 1) and len(text(j)) <= 40 and not text(j).endswith(".")
+                  and stacked(block[-1], j) and stacked(j, j + 1)):
+                block += [j, j + 1]
+                j += 2
+            else:
+                break
+        if len(block) > 1:
+            title = " ".join(text(k) for k in block)[:220]
+            out.update({k: title for k in block})
+        i = j
+    return out
+
+
+def _running_furniture(units: list[dict[str, Any]]) -> set[str]:
+    """unit_ids of running headers/footers: lines in the top 4% / bottom 7% band that are a bare page number or
+    whose text (digits ignored) recurs in that band on 3+ pages. Position alone is not enough: a last-page
+    contact line can sit in the bottom band too."""
+    band: list[tuple[str, str, int]] = []
+    for u in units:
+        box = _norm_bbox_coords(u.get("bbox_json"))
+        if box is not None and (box[3] <= 0.04 or box[1] >= 0.93):
+            txt = re.sub(r"\s+", " ", str(u.get("content_text") or "")).strip().lower()
+            band.append((str(u.get("unit_id", "")), txt, int(u.get("physical_page_num") or 0)))
+    pages_with: dict[str, set[int]] = {}
+    for _, txt, pnum in band:
+        pages_with.setdefault(re.sub(r"\d+", "#", txt), set()).add(pnum)
+    return {
+        uid for uid, txt, _ in band
+        if re.fullmatch(r"\d{1,4}", txt) or len(pages_with[re.sub(r"\d+", "#", txt)]) >= 3
+    }
+
+
+def _reading_order(units: list[dict[str, Any]], furniture: set[str] | None = None) -> list[dict[str, Any]]:
+    """Order one page's units for reading: full-width lines and headings alone on their row split the page into
+    bands, and inside a band
+    each column (units whose x-ranges overlap) is read top-down, left column first. Callers load units
+    ORDER BY unit_id (random UUIDs), so the incoming order carries no meaning when boxes exist."""
+    boxed = [(b, u) for u in units if (b := _norm_bbox_coords(u.get("bbox_json"))) is not None]
+    if len(boxed) < len(units):  # shortcut: without boxes for every unit, keep the given order
+        return units
+    boxed.sort(key=lambda bu: (bu[0][1], bu[0][0]))
+    # running header/footer lines would join a body column and reorder it: read them first / last
+    furniture = furniture or set()
+    is_furn = lambda u: str(u.get("unit_id", "")) in furniture  # noqa: E731
+    top = [u for b, u in boxed if is_furn(u) and b[1] < 0.5]
+    bottom = [u for b, u in boxed if is_furn(u) and b[1] >= 0.5]
+    boxed = [(b, u) for b, u in boxed if not is_furn(u)]
+    ordered: list[dict[str, Any]] = list(top)
+    band: list[tuple[tuple[float, float, float, float], dict[str, Any]]] = []
+
+    def flush() -> None:
+        columns: list[list] = []  # [x0, x1, members]
+        for b, u in band:
+            overlaps = [(min(b[2], c[1]) - max(b[0], c[0]), c) for c in columns if b[0] < c[1] and b[2] > c[0]]
+            col = max(overlaps, key=lambda oc: oc[0])[1] if overlaps else None  # the column it mostly sits in
+            if col is None:
+                columns.append([b[0], b[2], [u]])
+            else:
+                col[0], col[1] = min(col[0], b[0]), max(col[1], b[2])
+                col[2].append(u)
+        for col in sorted(columns, key=lambda c: c[0]):
+            ordered.extend(col[2])  # band is already sorted top-down
+        band.clear()
+
+    def alone_on_row(b: tuple[float, float, float, float]) -> bool:
+        # nothing else shares this line's vertical extent: a section heading or full line between blocks
+        return not any(o is not b and o[1] < b[3] - 0.002 and o[3] > b[1] + 0.002 for o, _ in boxed)
+
+    def neighbour_column_ended(i: int, b: tuple[float, float, float, float]) -> bool:
+        # a band column beside the heading with nothing below it: the heading is inside its own column
+        # (that column just runs on after the other ended), not a break across the page
+        below = [o for o, _ in boxed[i + 1:] if o[1] < 0.93]
+        return any(
+            not (c[0] < b[2] and c[2] > b[0]) and not any(o[0] < c[2] and o[2] > c[0] for o in below)
+            for c, _ in band
+        )
+
+    for i, (b, u) in enumerate(boxed):
+        # full-width line, or a heading alone on its row (a section break); plain lone lines are left alone:
+        # OCR line jitter in two-column text would otherwise split the columns
+        is_lone_heading = (
+            str(u.get("unit_type") or "").lower() == "heading"
+            and not _continues_sentence(str(u.get("content_text") or "").strip())
+            and alone_on_row(b)
+            and not neighbour_column_ended(i, b)
+        )
+        if b[2] - b[0] > 0.55 or is_lone_heading:
+            flush()
+            ordered.append(u)
+        else:
+            band.append((b, u))
+    flush()
+    return ordered + bottom
+
+
 def _resolve_table_heading_context(
     table: dict[str, Any],
     page_units: list[dict[str, Any]],
@@ -204,6 +369,32 @@ def _resolve_table_heading_context(
 
     indexed_candidates.sort(key=lambda item: (item[0], item[2]))
 
+    page_boxes = [b for u in page_units if (b := _norm_bbox_coords(u.get("bbox_json"))) is not None]
+
+    def _has_row_neighbour(idx: int) -> bool:
+        # text beside it on the same row: the top block of a section (e.g. a KPI box), not a page banner
+        box = _norm_bbox_coords(page_units[idx].get("bbox_json"))
+        if box is None:
+            return False
+        return any(
+            o != box and o[1] < box[3] - 0.002 and o[3] > box[1] + 0.002 and (o[0] >= box[2] or o[2] <= box[0])
+            for o in page_boxes
+        )
+
+    def _below_body_text(idx: int) -> bool:
+        # a sentence above it (text carried over from the previous page): a figure/section title, not a banner
+        box = _norm_bbox_coords(page_units[idx].get("bbox_json"))
+        if box is None:
+            return False
+        for u in page_units:
+            ob = _norm_bbox_coords(u.get("bbox_json"))
+            txt = re.sub(r"\s+", " ", str(u.get("content_text") or "")).strip()
+            is_body = str(u.get("unit_type") or "text").lower() not in {"heading", "title"}
+            # "19. Provisions" style numbering is not a sentence: need a full stop after a lowercase word
+            if ob is not None and ob[3] <= box[1] + 0.002 and is_body and re.search(r"[a-z)]\.(?:\s+[A-Z]|$)", txt):
+                return True
+        return False
+
     # 1. Running header / top-12% banner candidates (explicit headings or short non-prose banner text)
     top_banners = [
         item
@@ -211,6 +402,8 @@ def _resolve_table_heading_context(
         if item[0] <= 0.12
         and len(item[5]) <= 180
         and (item[4] == "heading" or (item[5].count(". ") == 0 and not item[5].endswith(".")))
+        and not _has_row_neighbour(item[2])
+        and not _below_body_text(item[2])
     ]
 
     # 2. Nearest preceding explicit heading strictly above table.y0 (or upper 70% when table_y0 is unknown)
@@ -308,20 +501,33 @@ class BGEChunker:
             pnum = int(u["physical_page_num"])
             by_page.setdefault(pnum, []).append(u)
 
+        furniture = _running_furniture(units)
         for pnum in sorted(by_page):
-            page_units = by_page[pnum]
+            page_units = _reading_order(by_page[pnum], furniture)
             prose_groups: list[tuple[str | None, list[str], list[str]]] = []
             figure_units: list[dict[str, Any]] = []
 
-            for u in page_units:
+            section: str | None = None  # nearest heading so far, for units the extractor left without one
+            joined_titles = _heading_blocks(page_units)
+            for idx, u in enumerate(page_units):
                 utype = str(u.get("unit_type", "text"))
                 content = str(u.get("content_text") or "").strip()
                 if not content:
                     continue
+                heading_path = u.get("heading_path")
+                if str(u.get("extractor") or "").startswith(_ROW_ORDER_SECTION_EXTRACTORS):
+                    heading_path = None  # recomputed below in reading order
+                    u = {**u, "heading_path": None}
+                if idx in joined_titles:
+                    section = heading_path or joined_titles[idx]
+                elif utype == "heading" and not _continues_sentence(content):
+                    section = heading_path or re.sub(r"\s+", " ", content)[:220]
+                if not heading_path and section and str(u.get("unit_id", "")) not in furniture:
+                    heading_path = section
+                    u = {**u, "heading_path": heading_path}
                 if utype in {"figure", "chart"}:
                     figure_units.append(u)
                     continue
-                heading_path = u.get("heading_path")
                 if prose_groups and prose_groups[-1][0] == heading_path:
                     prose_groups[-1][1].append(content)
                     prose_groups[-1][2].append(str(u.get("unit_id", "")))
@@ -370,7 +576,7 @@ class BGEChunker:
                 fig_run_id = UUID(str(fig_run_raw)) if fig_run_raw else None
                 heading_path = fig.get("heading_path")
                 prefix = f"[Figure | Section: {heading_path}]\n" if heading_path else "[Figure]\n"
-                for piece in split_text_token_safe(
+                for piece in split_figure_text(
                     str(fig.get("content_text") or ""),
                     max_tokens=self.max_tokens,
                     overlap_tokens=self.prose_overlap_tokens,

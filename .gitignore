@@ -30,3 +30,16 @@ answers.json
 # OS / editor artifacts
 .DS_Store
 Thumbs.db
+
+# GPU-run workspace: keep scripts and the run report, not environments, weights or run outputs
+gpu_run/convert_env/
+gpu_run/ca-bundle.pem
+gpu_run/**/*.pt
+gpu_run/results/*
+
+# Generated code graph
+graphify-out/
+# contain internal GPU host / SSH access details: kept local only
+gpu_run/README.md
+gpu_run/ollama_bridge.py
+gpu_run/run_full_pipeline.ps1

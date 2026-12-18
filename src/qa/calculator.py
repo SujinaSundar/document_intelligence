@@ -71,8 +71,14 @@ class CalculationOperand(BaseModel):
         if isinstance(v, (int, float)):
             return Decimal(str(v))
         if isinstance(v, str):
-            cleaned = v.strip().replace(",", "").lstrip("$€£")
-            return Decimal(cleaned)
+            # a percentage operand stays in points: '15.1%' -> 15.1
+            cleaned = v.strip().replace(",", "").replace("\u2212", "-").lstrip("$€£").removesuffix("%").strip()
+            negative = cleaned.startswith("(") and cleaned.endswith(")")  # accounting negative: (354)
+            try:
+                num = Decimal(cleaned[1:-1].lstrip("$€£") if negative else cleaned)
+            except InvalidOperation:  # not a ValueError: pydantic would let it escape as a crash
+                raise ValueError(f"Cannot convert {v!r} to Decimal") from None
+            return -num if negative else num
         raise ValueError(f"Cannot convert {v!r} to Decimal")
 
 

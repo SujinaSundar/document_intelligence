@@ -40,8 +40,17 @@ _EMAIL_INTENT_RE = re.compile(
 )
 
 _MAX_RERANK_CANDIDATES = 20
+_MAX_PAGE_FIGURES = 6  # extra rerank slots for same-page figure chunks (max 2 per page)
 _MAX_TABLE_CONTEXT_CHARS = 2400
 _MAX_TOTAL_TABLES_CHARS = 6000
+# tables from sections the evidence refers to ("Note 10", "Annex C"): their own budget, so they are not crowded out
+_MAX_REFERENCED_TABLES = 8
+_MAX_REFERENCED_TABLES_PER_SECTION = 6
+_MAX_REFERENCED_TABLES_CHARS = 6000
+_MAX_REFERRED_ROWS = 1  # statement rows (Note column) followed per table: the one the query is about
+# cross-encoder logit below which a table in a referenced section is plainly off-topic (long multi-part questions
+# score even relevant tables around -1..2, unrelated ones -4..-9)
+_REFERENCED_TABLE_MIN_SCORE = -3.0
 
 _STOPWORDS = {
     "what", "which", "where", "when", "who", "whom", "whose", "why", "how",
@@ -66,6 +75,10 @@ class ParentTableContext(BaseModel):
     integrity_status: str = "valid"
     logical_table_id: UUID | None = None
     segment_order: int | None = None
+    # set for a table pulled in because retrieved evidence refers to its section ("Note 10", "Annex C"):
+    # the referring chunk (it ranks the table) and one stored chunk of the table (what the model cites)
+    referenced_from_chunk_id: UUID | None = None
+    citable_chunk_id: UUID | None = None
 
 
 class FootnoteContext(BaseModel):
@@ -106,6 +119,45 @@ class RetrievalResult(BaseModel):
     excluded_attachments: list[str] = Field(default_factory=list)
     used_reranker: bool = False
     latency_ms: int = 0
+
+
+def merge_planned_retrievals(
+    base: RetrievalResult,
+    planned: list[RetrievalResult],
+    *,
+    per_query: int = 2,
+    max_table_chars: int = _MAX_TOTAL_TABLES_CHARS,
+    keep_head: int = 4,
+) -> RetrievalResult:
+    """Add each planned search's top `per_query` new chunks (with their parent tables while the table budget
+    allows, and their footnotes) after the question's own top `keep_head` results and before the rest of them.
+    Nothing is removed; the order matters because the synthesis prompt is trimmed from the end."""
+    head, tail = list(base.chunks[:keep_head]), list(base.chunks[keep_head:])
+    chunks: list[RetrievedChunk] = []
+    seen = {c.chunk_id for c in base.chunks}
+    tables = {t.table_id: t for t in base.parent_tables}
+    table_chars = sum(len(t.markdown_text) for t in tables.values())
+    footnotes = {f.unit_id: f for f in base.footnotes}
+    for res in planned:
+        res_tables = {t.table_id: t for t in res.parent_tables}
+        added = 0
+        for c in res.chunks:
+            if added >= per_query:
+                break
+            if c.chunk_id in seen:
+                continue
+            chunks.append(c)
+            seen.add(c.chunk_id)
+            added += 1
+            tbl = res_tables.get(c.parent_table_id) if c.parent_table_id else None
+            if tbl is not None and tbl.table_id not in tables and table_chars + len(tbl.markdown_text) <= max_table_chars:
+                tables[tbl.table_id] = tbl
+                table_chars += len(tbl.markdown_text)
+            footnotes.update({f.unit_id: f for f in c.linked_footnotes})
+    return base.model_copy(
+        update={"chunks": [*head, *chunks, *tail], "parent_tables": list(tables.values()),
+                "footnotes": list(footnotes.values())}
+    )
 
 
 class RetrievalMetrics(BaseModel):
@@ -303,6 +355,23 @@ def _email_question_echo_overlap(query: str, email_text: str) -> float:
     q_only_overlap = _calc_overlap(q_sents) if q_sents else 0.0
     # Boost overlap signal if the match comes primarily from echoed question sentences
     return max(full_overlap, q_only_overlap)
+
+
+_TERM_RE = re.compile(r"[a-z][a-z0-9]{2,}")
+_TERM_STOPWORDS = _STOPWORDS | {
+    "other", "its", "any", "each", "all", "not", "per", "but", "our", "their", "than", "also", "including",
+    "explain", "provide", "identify", "analyse", "analyze", "compared", "between", "within", "year", "years",
+}
+
+
+def _content_terms(text: str | None) -> set[str]:
+    """Lower-case content words of a query, row label or table, singularised ('assets' -> 'asset')."""
+    out = set()
+    for w in _TERM_RE.findall(str(text or "").lower()):
+        if w in _TERM_STOPWORDS:
+            continue
+        out.add(w[:-1] if len(w) > 4 and w.endswith("s") and not w.endswith("ss") else w)
+    return out
 
 
 def _cap_parent_table_context(
@@ -545,6 +614,34 @@ class HybridRetriever:
             else:
                 rerank_cids = list(dict.fromkeys([*reserved_pos, *ordered_cids]))[:_MAX_RERANK_CANDIDATES]
 
+            # 3b. A diagram's box labels rarely repeat the question's words; its caption, legend and nearby prose
+            # do. Pull figure chunks of shortlisted pages into the rerank pool at their page's score.
+            page_best: dict[tuple[str, int], str] = {}
+            for c in rerank_cids:
+                row = candidates[c]
+                if row.get("source_id") is not None and row.get("physical_page_num") is not None:
+                    page_best.setdefault((str(row["source_id"]), int(row["physical_page_num"])), c)
+            if page_best:
+                page_rank = {page: rerank_cids.index(anchor) for page, anchor in page_best.items()}
+                fig_rows = self._page_figure_search(conn, list(page_best), scope_clause, scope_params)
+                # best-ranked pages first; a page of many small figure tiles gets no more than its share
+                fig_rows.sort(key=lambda r: page_rank[(str(r["source_id"]), int(r["physical_page_num"]))])
+                added = 0
+                per_page: dict[tuple[str, int], int] = {}
+                for row in fig_rows:
+                    cid = str(row["chunk_id"])
+                    page = (str(row["source_id"]), int(row["physical_page_num"]))
+                    if cid in candidates or added >= _MAX_PAGE_FIGURES or per_page.get(page, 0) >= 2:
+                        continue
+                    added += 1
+                    per_page[page] = per_page.get(page, 0) + 1
+                    anchor = page_best[page]
+                    candidates[cid] = row
+                    scores[cid] = scores[anchor]
+                    adjusted_scores[cid] = adjusted_scores[anchor] - 1e-6
+                    signals[cid] = ["page_figure"]
+                    rerank_cids.append(cid)
+
             # 4. Local cross-encoder reranking (BAAI/bge-reranker-base, capped to <= 20 candidates)
             rerank_scores: dict[str, float] = {}
             rerank_active = bool(use_reranker and self.use_reranker)
@@ -690,7 +787,7 @@ class HybridRetriever:
                     seen_tables[sib_id_str] = bounded_sib
                     seen_tables_chars += len(bounded_sib.markdown_text)
 
-        return RetrievalResult(
+        result = RetrievalResult(
             query=query,
             chunks=result_chunks,
             parent_tables=list(seen_tables.values()),
@@ -699,6 +796,18 @@ class HybridRetriever:
             used_reranker=bool(rerank_scores),
             latency_ms=total_timer.latency_ms,
         )
+        return self.add_referenced_tables(conn, query, result)
+
+    def add_referenced_tables(
+        self, conn: psycopg.Connection, query: str, result: RetrievalResult
+    ) -> RetrievalResult:
+        """Add the tables of sections the result's chunks refer to. Run again after merging several searches, so a
+        reference that only a later search retrieved is followed too."""
+        seen = {str(t.table_id): t for t in result.parent_tables}
+        extra = self._fetch_referenced_tables(conn, query, result.chunks, seen)
+        if not extra:
+            return result
+        return result.model_copy(update={"parent_tables": [*result.parent_tables, *extra]})
 
     @staticmethod
     def _build_scope_clause(
@@ -711,6 +820,29 @@ class HybridRetriever:
         if source_id is not None:
             return "c.source_id = %s", [str(source_id)]
         return "TRUE", []
+
+    @staticmethod
+    def _page_figure_search(
+        conn: psycopg.Connection,
+        pages: list[tuple[str, int]],
+        scope_clause: str,
+        scope_params: list[Any],
+    ) -> list[dict[str, Any]]:
+        return conn.execute(
+            f"""
+            SELECT c.chunk_id, c.thread_id, c.source_id, c.physical_page_num,
+                   c.chunk_type, c.parent_table_id, c.content_text, c.metadata_json,
+                   s.attachment_filename, 0.0 AS score
+            FROM chunks c
+            LEFT JOIN sources s ON s.source_id = c.source_id
+            WHERE {scope_clause} AND c.chunk_type = 'figure'
+              AND (c.source_id, c.physical_page_num) IN (
+                  SELECT * FROM unnest(%s::uuid[], %s::int[])
+              )
+            ORDER BY c.physical_page_num, c.chunk_id
+            """,
+            (*scope_params, [p[0] for p in pages], [p[1] for p in pages]),
+        ).fetchall()
 
     def _dense_search(
         self,
@@ -1037,6 +1169,152 @@ class HybridRetriever:
             )
             out[str(tbl.table_id)] = tbl
         return out
+
+    def _fetch_referenced_tables(
+        self,
+        conn: psycopg.Connection,
+        query: str,
+        chunks: list[RetrievedChunk],
+        seen_tables: dict[str, ParentTableContext],
+    ) -> list[ParentTableContext]:
+        """Tables of the sections retrieved evidence refers to ("see Note 10", "Annex C", a statement row's Note
+        column), scored against the query by the same cross-encoder that ranks chunks, each ranked with the chunk
+        that refers to it."""
+        if not chunks:
+            return []
+        rank_of_chunk = {str(c.chunk_id): i for i, c in enumerate(chunks)}
+        chunk_of_table: dict[str, str] = {}
+        for c in chunks:
+            if c.parent_table_id is not None:
+                chunk_of_table.setdefault(str(c.parent_table_id), str(c.chunk_id))
+        refs = conn.execute(
+            """
+            SELECT source_id, from_chunk_id, from_table_id, row_label, target_start_page, target_end_page
+            FROM section_references
+            WHERE from_chunk_id = ANY(%s::uuid[]) OR from_table_id = ANY(%s::uuid[])
+            """,
+            (list(rank_of_chunk), list(chunk_of_table)),
+        ).fetchall()
+        if not refs:
+            return []
+
+        q_terms = _content_terms(query)
+        # a statement table refers to many notes: follow only its rows that share a word with the query, and of
+        # those the _MAX_REFERRED_ROWS the cross-encoder ranks highest
+        row_refs = [r for r in refs if r["row_label"] is not None and _content_terms(r["row_label"]) & q_terms]
+        labels = list(dict.fromkeys(str(r["row_label"]) for r in row_refs))
+        label_scores = self._rerank_candidates(query, labels, labels, source_id=None, conn=conn) if labels else {}
+        keep_rows: set[tuple[str, str]] = set()
+        for tid in {str(r["from_table_id"]) for r in row_refs}:
+            mine = list(dict.fromkeys(str(r["row_label"]) for r in row_refs if str(r["from_table_id"]) == tid))
+            mine.sort(key=lambda lab: -label_scores.get(lab, 0.0))
+            keep_rows |= {(tid, lab) for lab in mine[:_MAX_REFERRED_ROWS]}
+        sections: dict[tuple[str, int, int], str] = {}  # target section -> best-ranked referring chunk
+        for r in refs:
+            if r["row_label"] is not None and (str(r["from_table_id"]), str(r["row_label"])) not in keep_rows:
+                continue
+            referrer = str(r["from_chunk_id"]) if r["from_chunk_id"] else chunk_of_table[str(r["from_table_id"])]
+            key = (str(r["source_id"]), int(r["target_start_page"]), int(r["target_end_page"]))
+            if key not in sections or rank_of_chunk[referrer] < rank_of_chunk[sections[key]]:
+                sections[key] = referrer
+        if not sections:
+            return []
+
+        candidates: list[tuple[dict[str, Any], str, tuple[str, int, int]]] = []
+        for (sid, start, end), referrer in sections.items():
+            rows = conn.execute(
+                """
+                SELECT st.table_id, st.source_id, st.physical_page_num, st.table_title, st.flattened_headers,
+                       st.rows_json, st.markdown_text, st.detected_unit, st.integrity_status, st.logical_table_id,
+                       ts.segment_order, cc.chunk_id AS citable_chunk_id, cc.content_text AS citable_text
+                FROM structured_tables st
+                LEFT JOIN extraction_runs er ON er.run_id = st.extraction_run_id
+                LEFT JOIN table_segments ts ON ts.table_id = st.table_id
+                JOIN LATERAL (
+                    SELECT c.chunk_id, c.content_text FROM chunks c WHERE c.parent_table_id = st.table_id
+                    ORDER BY (c.metadata_json->>'row_start')::int NULLS FIRST LIMIT 1
+                ) cc ON TRUE
+                WHERE st.source_id = %s AND st.physical_page_num BETWEEN %s AND %s
+                  AND (st.extraction_run_id IS NULL OR er.is_current = TRUE)
+                """,
+                (sid, start, end),
+            ).fetchall()
+            candidates += [(r, referrer, (sid, start, end)) for r in rows if str(r["table_id"]) not in seen_tables]
+        uniq = {str(c[0]["table_id"]): c for c in candidates}
+        if not uniq:
+            return []
+        tids = list(uniq)
+        # the chunk text carries the section heading ("10. Net pension asset"), which the bare table lacks
+        scores = self._rerank_candidates(
+            query, [str(uniq[t][0]["citable_text"] or "")[:2000] for t in tids], tids,
+            source_id=None, conn=conn,
+        )
+        # the document itself names the section, so its best table always comes; the score only drops the
+        # section's other tables that are plainly off the query's topic (a section's page range can overrun)
+        best_of_section: dict[tuple[str, int, int], str] = {}
+        for t in tids:
+            sec = uniq[t][2]
+            if sec not in best_of_section or scores.get(t, 0.0) > scores.get(best_of_section[sec], 0.0):
+                best_of_section[sec] = t
+        keep = set(best_of_section.values()) | {t for t in tids if scores.get(t, 0.0) > _REFERENCED_TABLE_MIN_SCORE}
+        chosen = sorted(keep, key=lambda t: (rank_of_chunk[uniq[t][1]], int(uniq[t][0]["physical_page_num"]),
+                                             -scores.get(t, 0.0)))
+
+        out: list[ParentTableContext] = []
+        per_section: dict[tuple[str, int, int], int] = {}
+        used_chars = 0
+        for t in chosen:
+            r, referrer, sec = uniq[t]
+            if len(out) >= _MAX_REFERENCED_TABLES or used_chars >= _MAX_REFERENCED_TABLES_CHARS:
+                break
+            if per_section.get(sec, 0) >= _MAX_REFERENCED_TABLES_PER_SECTION:
+                continue
+            headers = json.loads(r["flattened_headers"]) if isinstance(r["flattened_headers"], str) else r["flattened_headers"]
+            data = json.loads(r["rows_json"]) if isinstance(r["rows_json"], str) else r["rows_json"]
+            tbl = _cap_parent_table_context(
+                ParentTableContext(
+                    table_id=UUID(str(r["table_id"])),
+                    source_id=UUID(str(r["source_id"])),
+                    physical_page_num=int(r["physical_page_num"]),
+                    table_title=r["table_title"],
+                    flattened_headers=list(headers or []),
+                    rows_json=[[str(c) for c in row] for row in (data or [])],
+                    markdown_text=str(r["markdown_text"] or ""),
+                    detected_unit=r["detected_unit"],
+                    integrity_status=str(r["integrity_status"] or "valid"),
+                    logical_table_id=UUID(str(r["logical_table_id"])) if r.get("logical_table_id") else None,
+                    segment_order=int(r["segment_order"]) if r.get("segment_order") is not None else None,
+                    referenced_from_chunk_id=UUID(referrer),
+                    citable_chunk_id=UUID(str(r["citable_chunk_id"])),
+                ),
+                max_chars=min(_MAX_TABLE_CONTEXT_CHARS, _MAX_REFERENCED_TABLES_CHARS - used_chars),
+            )
+            if not tbl.markdown_text:
+                continue
+            out.append(tbl)
+            per_section[sec] = per_section.get(sec, 0) + 1
+            used_chars += len(tbl.markdown_text)
+        return self._with_referenced_siblings(conn, out, {**seen_tables, **{str(t.table_id): t for t in out}})
+
+    @classmethod
+    def _with_referenced_siblings(
+        cls,
+        conn: psycopg.Connection,
+        tables: list[ParentTableContext],
+        seen_tables: dict[str, ParentTableContext],
+    ) -> list[ParentTableContext]:
+        """A referenced table split across pages comes with its other halves, ranked and cited with it."""
+        by_lid = {str(t.logical_table_id): t for t in tables if t.logical_table_id is not None}
+        if not by_lid:
+            return tables
+        have = {str(t.table_id) for t in tables} | set(seen_tables)
+        extra = [
+            sib.model_copy(update={"referenced_from_chunk_id": by_lid[str(sib.logical_table_id)].referenced_from_chunk_id,
+                                   "citable_chunk_id": by_lid[str(sib.logical_table_id)].citable_chunk_id})
+            for sib in cls._fetch_logical_sibling_tables(conn, [UUID(lid) for lid in by_lid])
+            if str(sib.table_id) not in have
+        ]
+        return [*tables, *(_cap_parent_table_context(t) for t in extra)]
 
     @staticmethod
     def _fetch_logical_sibling_tables(
